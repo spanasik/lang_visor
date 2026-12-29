@@ -186,17 +186,17 @@ All measurements below are on the same machine and the same
 `zeroshot_test.tsv` corpus (224,583 rows, 76 languages), single-threaded,
 excluding artifact loading unless noted.
 
-| Parameter | lingua-rs 1.8.0 (high-accuracy) | ELDC (a0301db) | lang_visor 0.0.5 |
-|---|---:|---:|---:|
-| Disk (models/executable) | ~290–300 MB | 23 MB (exe) | **43.68 MiB** |
-| Working Set | 165.9 MB | **29.1 MB** | 98.3 MB |
-| Private memory | **7.9 MB** | **5.0 MB** | 101.1 MB |
-| Total (224,583 rows) | 115.896 s | **0.139 s** | 1.555 s |
-| Mean latency | 516.1 µs | **0.62 µs*** | 6.9 µs |
-| p50 | 251.0 µs | n/a* | **1.8 µs** |
-| p95 | 2177.5 µs | n/a* | **28.9 µs** |
-| p99 | 3053.3 µs | n/a* | **48.9 µs** |
-| Throughput | ~1.9k rows/s | **~1.62M rows/s*** | ~144k rows/s |
+| Parameter | lingua-rs 1.8.0 | ELDC (a0301db) | LangIdentify lite | LangIdentify full | lang_visor 0.0.5 Full76 |
+|---|---:|---:|---:|---:|---:|
+| Disk (models/executable) | ~290–300 MB | 23 MB (exe) | 25 MB (exe) | 97 MB (exe) | **43.68 MiB** |
+| Working Set | 165.9 MB | **29.1 MB** | 206.4 MB | 1880.2 MB | 98.3 MB |
+| Private memory | **7.9 MB** | **5.0 MB** | 183.6 MB | 1842.1 MB | 101.1 MB |
+| Total (224,583 rows) | 115.896 s | **0.139 s** | 1.07–1.12 s | 1.35–1.38 s | 1.555 s |
+| Mean latency | 516.1 µs | **0.62 µs*** | 4.8–5.0 µs | 6.0–6.2 µs | 6.9 µs |
+| p50 | 251.0 µs | n/a* | 1.9–2.0 µs | 2.3 µs | **1.8 µs** |
+| p95 | 2177.5 µs | n/a* | 19.2–20.2 µs | 25.0–25.6 µs | 28.9 µs |
+| p99 | 3053.3 µs | n/a* | 28.3–29.6 µs | 37.2–38.3 µs | 48.9 µs |
+| Throughput | ~1.9k rows/s | **~1.62M rows/s*** | ~200–210k rows/s | ~163–166k rows/s | ~144k rows/s |
 
 \* ELDC is a C CLI that reads one text per line and writes one language code per
 line; its total/mean/throughput are end-to-end batch numbers, so per-row
@@ -207,7 +207,10 @@ coverage and a different label space (see below).
 Methodology: lang_visor numbers come from `examples/eval.rs` (TSV parsing,
 `detect()` with softmax confidence, per-row timing); lingua-rs from a separate
 preloaded high-accuracy all-language benchmark; ELDC from its CLI
-(`eldc < input.txt > codes.txt`). The harnesses are not byte-for-byte identical.
+(`eldc < input.txt > codes.txt`); LangIdentify (Rust crate 0.1.0, commit
+`f3d9925`, Apache-2.0) from a local standalone harness using its embedded
+model data (lite and full features). The harnesses are not byte-for-byte
+identical.
 
 ### Accuracy on the same test set
 
@@ -219,9 +222,13 @@ accuracy reports):
 | lang_visor 0.0.5 Full76 | 224,583 | 76/76 | **90.0567%** | 81.1129% | 91.8187% | 97.0891% |
 | lingua-rs 1.8.0 (high-accuracy) | 221,852 | 75/76 (`lb` unsupported) | 86.2836% | 73.7930% | 88.8919% | 95.9950% |
 | lang_visor 0.0.5 Full76 on lingua's 75 | 221,852 | 75 | 90.0718% | — | — | — |
+| LangIdentify lite (73-lang overlap) | 215,583 | 73/76 (`bs,kk,mr` unsupported) | 87.4206% | 75.4616% | 89.4429% | 97.1511% |
+| LangIdentify full (73-lang overlap) | 215,583 | 73/76 (`bs,kk,mr` unsupported) | 90.1384% | 80.7893% | 92.1422% | 97.3202% |
+| lang_visor 0.0.5 Full76 on LangIdentify's 73 | 215,583 | 73 | **90.4547%** | — | — | — |
 | ELDC (a0301db) | 159,781 | 54/76 overlap | 91.5722% | 82.2058% | 93.4829% | 98.9931% |
 | lang_visor 0.0.5 Full76 on ELDC's 54 | 159,781 | 54 | 91.0071% | — | — | — |
 | **lang_visor 0.0.5 Fast54 on ELDC's 54** | 159,781 | 54 | **93.1876%** | 85.2755% | 94.9714% | 99.2848% |
+| lang_visor 0.0.5 Fast54 on LangIdentify's 53 | 156,781 | 53 | **93.1356%** | — | — | — |
 
 ELDC supports 60 languages, of which 54 overlap with our 76; in particular
 `id`, `bs`, and `nn` are absent, and Norwegian is a single `no` class. Counting
@@ -234,6 +241,16 @@ lingua-rs uses less private heap: its models reside in file-backed pages of the
 executable, whereas our loader keeps arrays in the heap. lingua-rs supports 75
 of our 76 languages (`lb` is absent); on all 224,583 rows with unsupported
 languages counted as wrong it scores 85.2344%.
+
+LangIdentify (Rust crate 0.1.0, commit `f3d9925`) supports 84 languages but
+lacks our `bs`, `kk`, and `mr` (73-language overlap, 215,583 rows); `nb` was
+mapped to its `no`, and both `zh-hans` and `zh-hant` were accepted for our
+`zh`. On all 224,583 rows with unsupported languages counted as wrong, its
+lite and full models score 83.9173% and 86.5261%. The full model reaches
+90.1384% on the 73-language overlap, close to our Full76 (90.4547%), but uses
+~1.9 GB RAM, loads in ~7.2 s, and ships as a 97 MB executable (lite: 25 MB
+executable, 206 MB WS, 1.45–1.49 s load, 87.4206% overlap accuracy). All
+numbers are single-threaded on the same machine/corpus.
 
 ## Data and licenses
 
