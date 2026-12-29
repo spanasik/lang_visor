@@ -1,4 +1,4 @@
-# lang_visor 0.0.4
+# lang_visor 0.0.5
 
 [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
 
@@ -25,17 +25,24 @@ fn main() -> Result<(), String> {
 smaller), disable default features and use `from_bytes` or `from_dir`:
 
 ```toml
-lang_visor = { version = "0.0.4", default-features = false }
+lang_visor = { version = "0.0.5", default-features = false }
 ```
 
 Available methods:
 
-- `LanguageDetector::new()` — embedded constructor; requires the `bundled`
-  feature (enabled by default).
+- `LanguageDetector::new()` — embedded Full76 constructor; requires the
+  `bundled` feature (enabled by default).
+- `LanguageDetector::new_variant(ModelVariant::Fast54)` — embedded 54-language
+  fast variant (also `ModelVariant::Full76`; requires `bundled`).
 - `LanguageDetector::from_bytes(model, freq)` — load compressed or raw
-  artifact bytes in memory (e.g. from `include_bytes!`).
+  artifact bytes in memory (e.g. from `include_bytes!`) for the full model.
+- `LanguageDetector::from_bytes_with_languages(model, freq, languages)` — same
+  for a model whose label order is a subset/reordering of the 76-language
+  frequency table (frequency table is remapped automatically).
 - `LanguageDetector::from_dir(path)` — loads `artifacts/model.lvm2.zst`,
   `artifacts/freq_table.lvp2.zst`, and (if present) `data/tech_tokens.txt`.
+- `LanguageDetector::from_dir_variant(path, ModelVariant::Fast54)` /
+  `from_paths_variant(model, freq, variant)` — explicit variant loading.
 - `LanguageDetector::from_paths(model, freq)` — explicit artifact paths.
 - `detect(&self, text) -> Option<Detection>` — best language, score, and
   softmax confidence; returns `None` for empty/tech-only input.
@@ -43,10 +50,31 @@ Available methods:
   without softmax confidence; returns `None` for empty/tech-only input.
 - `detect_all(&self, text) -> Vec<Detection>` — all 76 languages sorted by score.
 - `scores(&self, text) -> Vec<(&'static str, f32)>` — raw logits per language.
-- `with_betas(single, pairs, sentences)` — override frequency-reranker weights
-  (defaults: `12.0 / 6.0 / 0.25`).
+- `with_betas(single, pairs, sentences)` — override frequency-reranker weights.
+- `languages(&self) -> &'static [&'static str]` — languages supported by the
+  loaded detector (`LANGUAGES` or `LANGUAGES_FAST`).
 
-`LANGUAGES` is a public array of the 76 ISO codes in model order.
+`LANGUAGES` is a public array of the 76 ISO codes in model order;
+`LANGUAGES_FAST` is the 54-language subset in fast model order.
+
+## Model variants
+
+`ModelVariant::Full76` (default) supports all 76 languages. `ModelVariant::Fast54`
+is a smaller ELDC-overlap model covering 54 languages that are present in both
+our data and ELDC's label set (the six ELDC-only languages `am, kn, ku, lo, ml,
+or` are absent from our data; unsupported in Fast54: `bs, cy, eo, ga, id, kk, la,
+lb, lg, mi, mk, mn, nn, sn, so, st, sw, tn, ts, xh, zu`).
+
+```rust
+use lang_visor::{LanguageDetector, ModelVariant};
+
+let fast = LanguageDetector::new_variant(ModelVariant::Fast54)?;
+let lang = fast.detect_lang("Bonjour le monde");
+```
+
+The Fast54 model shares `artifacts/freq_table.lvp2.zst`; the frequency table's
+language indices are remapped to the 54-language order at load time. It is
+faster per call and much smaller, at the cost of the 22 languages above.
 
 <details>
 <summary>All 76 supported ISO 639-1 codes</summary>
@@ -78,9 +106,12 @@ for memory measurement.
 
 | File | Size |
 |---|---:|
-| `artifacts/model.lvm2.zst` | 16,197,849 B (15.45 MiB) |
-| `artifacts/freq_table.lvp2.zst` | 29,607,397 B (28.23 MiB) |
-| **Total on disk** | **45,805,246 B (43.68 MiB)** |
+| `artifacts/model.lvm2.zst` (Full76) | 16,197,849 B (15.45 MiB) |
+| `artifacts/variants/fast54/model.lvm2.zst` (Fast54) | 2,755,923 B (2.63 MiB) |
+| `artifacts/freq_table.lvp2.zst` (shared) | 29,607,397 B (28.23 MiB) |
+| **Full76 + freq** | **45,805,246 B (43.68 MiB)** |
+| **Fast54 + freq** | **32,363,320 B (30.86 MiB)** |
+| **Both models + shared freq** | **48,561,169 B (46.31 MiB)** |
 
 - `model.lvm2.zst`: serialized `LVM2` (u8 cell counts, low/high byte planes of
   entries, ScriptModel, fast chunk feat_mode, aux parameters; CJK goes through
@@ -90,8 +121,10 @@ for memory measurement.
 - Load: ~315 ms total (model ~138 ms + frequency table ~180 ms); steady memory
   ~98 MB WS / ~101 MB private, peak during load ~146 MB. This is a heap-resident detector:
   it is not a good fit for tiny CLI or WASM targets. With `bundled` enabled the
-  compressed artifacts (~47 MiB) are also embedded in the consuming binary.
-- `model.meta.json` and `freq_table.meta.json` contain format and size metadata.
+  compressed artifacts are embedded in the consuming binary (~44 MiB for
+  Full76, ~31 MiB for Fast54).
+- `model.meta.json`, `variants/fast54/model.meta.json`, and `freq_table.meta.json`
+  contain format and size metadata.
 
 ## Test results
 
@@ -99,7 +132,9 @@ for memory measurement.
 
 ```text
 test detects_representative_languages ... ok
-test result: ok. 1 passed; 0 failed
+test bundled_constructor_works ... ok
+test fast54_variant_works ... ok
+test result: ok. 3 passed; 0 failed
 ```
 
 Full zero-shot benchmark (`examples/eval.rs`, 224,583 rows, all 76 languages):
@@ -123,6 +158,27 @@ during lexing, and the `detect_lang()` fast path. v0.0.3 added the bundled
 v0.0.4 switches the model to fast chunk/char-ngram features with the fast
 analyzer, token/frequency caches and a smaller artifact; accuracy improves to
 90.0567% and classification is ~1.5× faster than v0.0.3.
+v0.0.5 adds the bundled `Fast54` variant (54 ELDC-overlap languages, 2.63 MiB
+model, 93.1876% on its 54-language subset, ~4.1 µs mean).
+
+### Fast54 variant
+
+On the 54-language ELDC-overlap subset of the same test set (159,781 rows):
+
+| Metric | Fast54 |
+|---|---:|
+| Overall | **93.1876%** |
+| Single words | 85.2755% |
+| Word pairs | 94.9714% |
+| Sentences | 99.2848% |
+| Mean latency | 4.1 µs |
+| p50 / p95 / p99 | **1.3 / 15.9 / 32.1 µs** |
+| Total classify time | 0.662 s |
+| Load artifacts | ~259 ms (includes freq remap) |
+
+On the same 54-language subset, the full 76-language model scores 91.0071% and
+ELDC scores 91.5722%. Fast54 is also ~1.6× faster per call than Full76 and its
+model file is 2.63 MiB vs 15.45 MiB (shared frequency table stays 28.23 MiB).
 
 ## Comparison with other detectors
 
@@ -130,7 +186,7 @@ All measurements below are on the same machine and the same
 `zeroshot_test.tsv` corpus (224,583 rows, 76 languages), single-threaded,
 excluding artifact loading unless noted.
 
-| Parameter | lingua-rs 1.8.0 (high-accuracy) | ELDC (a0301db) | lang_visor 0.0.4 |
+| Parameter | lingua-rs 1.8.0 (high-accuracy) | ELDC (a0301db) | lang_visor 0.0.5 |
 |---|---:|---:|---:|
 | Disk (models/executable) | ~290–300 MB | 23 MB (exe) | **43.68 MiB** |
 | Working Set | 165.9 MB | **29.1 MB** | 98.3 MB |
@@ -145,7 +201,7 @@ excluding artifact loading unless noted.
 \* ELDC is a C CLI that reads one text per line and writes one language code per
 line; its total/mean/throughput are end-to-end batch numbers, so per-row
 p50/p95/p99 are not reported. ELDC is the fastest detector measured here
-(~11× faster than lang_visor 0.0.4 end-to-end), at the cost of narrower language
+(~11× faster than lang_visor 0.0.5 end-to-end), at the cost of narrower language
 coverage and a different label space (see below).
 
 Methodology: lang_visor numbers come from `examples/eval.rs` (TSV parsing,
@@ -160,11 +216,12 @@ accuracy reports):
 
 | Detector | Rows | Labels | Overall | Single | Pairs | Sentences |
 |---|---:|---:|---:|---:|---:|---:|
-| lang_visor 0.0.4 | 224,583 | 76/76 | **90.0567%** | 81.1129% | 91.8187% | 97.0891% |
+| lang_visor 0.0.5 Full76 | 224,583 | 76/76 | **90.0567%** | 81.1129% | 91.8187% | 97.0891% |
 | lingua-rs 1.8.0 (high-accuracy) | 221,852 | 75/76 (`lb` unsupported) | 86.2836% | 73.7930% | 88.8919% | 95.9950% |
-| lang_visor 0.0.4 on lingua's 75 | 221,852 | 75 | 90.0718% | — | — | — |
+| lang_visor 0.0.5 Full76 on lingua's 75 | 221,852 | 75 | 90.0718% | — | — | — |
 | ELDC (a0301db) | 159,781 | 54/76 overlap | 91.5722% | 82.2058% | 93.4829% | 98.9931% |
-| lang_visor 0.0.4 on ELDC's 54 | 159,781 | 54 | 91.0071% | — | — | — |
+| lang_visor 0.0.5 Full76 on ELDC's 54 | 159,781 | 54 | 91.0071% | — | — | — |
+| **lang_visor 0.0.5 Fast54 on ELDC's 54** | 159,781 | 54 | **93.1876%** | 85.2755% | 94.9714% | 99.2848% |
 
 ELDC supports 60 languages, of which 54 overlap with our 76; in particular
 `id`, `bs`, and `nn` are absent, and Norwegian is a single `no` class. Counting

@@ -1,4 +1,4 @@
-use lang_visor::LanguageDetector;
+use lang_visor::{LanguageDetector, ModelVariant};
 
 #[test]
 fn detects_representative_languages() {
@@ -25,4 +25,14 @@ fn detects_representative_languages() {
 fn bundled_constructor_works() {
     let det = LanguageDetector::new().expect("load bundled artifacts");
     assert_eq!(det.detect_lang("Bonjour le monde"), Some("fr"));
+}
+
+#[cfg(feature = "bundled")]
+#[test]
+fn fast54_variant_works() {
+    let det = LanguageDetector::new_variant(ModelVariant::Fast54).expect("load fast54 artifacts");
+    assert_eq!(det.detect_lang("Bonjour le monde"), Some("fr"));
+    assert_eq!(det.detect_lang("Съешь же ещё этих мягких французских булок, да выпей чаю."), Some("ru"));
+    assert_eq!(det.detect_lang("我想要一杯热咖啡，谢谢你。"), Some("zh"));
+    assert_eq!(det.languages(), &lang_visor::LANGUAGES_FAST);
 }

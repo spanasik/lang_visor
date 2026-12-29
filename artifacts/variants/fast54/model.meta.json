@@ -1,0 +1,17 @@
+{
+  "variant": "fast54",
+  "languages": [
+    "ar","az","be","bg","bn","ca","cs","da","de","el","en","es","et","eu","fa","fi","fr","gu","he","hi","hr","hu","hy","is","it","ja","ka","ko","lt","lv","mr","ms","nb","nl","pa","pl","pt","ro","ru","sk","sl","sq","sr","sv","ta","te","th","tl","tr","uk","ur","vi","yo","zh"
+  ],
+  "feat_mode": 5242880,
+  "features": "FEAT_CHUNK6 | FEAT_CHUNK_TRI",
+  "lvm2_bytes": 4904536,
+  "model_zst_bytes": 2755923,
+  "shared_freq_table": "artifacts/freq_table.lvp2.zst",
+  "train_rows": 2245730,
+  "test_rows": 159781,
+  "test_accuracy": 93.1876,
+  "mean_us": 4.3,
+  "p50_us": 1.3,
+  "p95_us": 16.9
+}

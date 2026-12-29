@@ -1071,6 +1071,28 @@ impl WordFreqTable {
             Err(_) => None,
         }
     }
+
+    fn remap(&self, map: &[u8]) -> Self {
+        let mut hashes: Vec<u64> = Vec::new();
+        let mut offsets: Vec<u32> = Vec::with_capacity(self.hashes.len() + 1);
+        let mut entries: Vec<(u8, i8)> = Vec::with_capacity(self.entries.len());
+        offsets.push(0);
+        for i in 0..self.hashes.len() {
+            let a = self.offsets[i] as usize;
+            let b = self.offsets[i + 1] as usize;
+            let start = entries.len();
+            for &(li, q) in &self.entries[a..b] {
+                if let Some(&m) = map.get(li as usize) {
+                    if m != 255 { entries.push((m, q)); }
+                }
+            }
+            if entries.len() > start {
+                hashes.push(self.hashes[i]);
+                offsets.push(entries.len() as u32);
+            }
+        }
+        Self::from_parts(hashes, offsets, entries)
+    }
 }
 
 const FREQ_CACHE_SIZE: usize = 16384;
@@ -1499,6 +1521,37 @@ pub const LANGUAGES: [&str; 76] = [
     "ur", "vi", "xh", "yo", "zh", "zu",
 ];
 
+pub const LANGUAGES_FAST: [&str; 54] = [
+    "ar", "az", "be", "bg", "bn", "ca", "cs", "da", "de", "el",
+    "en", "es", "et", "eu", "fa", "fi", "fr", "gu", "he", "hi",
+    "hr", "hu", "hy", "is", "it", "ja", "ka", "ko", "lt", "lv",
+    "mr", "ms", "nb", "nl", "pa", "pl", "pt", "ro", "ru", "sk",
+    "sl", "sq", "sr", "sv", "ta", "te", "th", "tl", "tr", "uk",
+    "ur", "vi", "yo", "zh",
+];
+
+/// Selects one of the bundled artifact sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelVariant {
+    /// Full 76-language model (90.0567% zero-shot).
+    Full76,
+    /// Smaller 54-language ELDC-overlap model (93.1876% on its subset).
+    Fast54,
+}
+
+impl ModelVariant {
+    pub fn name(self) -> &'static str {
+        match self { ModelVariant::Full76 => "full76", ModelVariant::Fast54 => "fast54" }
+    }
+
+    pub fn languages(self) -> &'static [&'static str] {
+        match self {
+            ModelVariant::Full76 => &LANGUAGES,
+            ModelVariant::Fast54 => &LANGUAGES_FAST,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Detection {
     pub language: &'static str,
@@ -1509,52 +1562,108 @@ pub struct Detection {
 pub struct LanguageDetector {
     model: LoadedModel,
     freq: WordFreqTable,
+    languages: &'static [&'static str],
     freq_beta: f32,
     freq_beta_pairs: f32,
     freq_beta_sent: f32,
 }
 
+fn remap_freq_for_languages(freq: WordFreqTable, languages: &'static [&'static str]) -> Result<WordFreqTable, String> {
+    if languages.len() == LANGUAGES.len() && languages.iter().zip(LANGUAGES.iter()).all(|(a, b)| a == b) {
+        return Ok(freq);
+    }
+    let mut map = vec![255u8; LANGUAGES.len()];
+    for (si, l) in languages.iter().enumerate() {
+        let oi = LANGUAGES.iter().position(|x| x == l)
+            .ok_or_else(|| format!("language {l} is not in the full frequency table"))?;
+        map[oi] = si as u8;
+    }
+    Ok(freq.remap(&map))
+}
+
 impl LanguageDetector {
     pub fn from_dir(dir: impl AsRef<Path>) -> Result<Self, String> {
+        Self::from_dir_variant(dir, ModelVariant::Full76)
+    }
+
+    pub fn from_dir_variant(dir: impl AsRef<Path>, variant: ModelVariant) -> Result<Self, String> {
         let d = dir.as_ref();
         let tech = d.join("data/tech_tokens.txt");
         if tech.exists() { let _ = lexicon::load_tech_tokens_from_file(&tech); }
-        let model = d.join("artifacts/model.lvm2.zst");
+        let model = match variant {
+            ModelVariant::Full76 => d.join("artifacts/model.lvm2.zst"),
+            ModelVariant::Fast54 => d.join("artifacts/variants/fast54/model.lvm2.zst"),
+        };
         let freq = d.join("artifacts/freq_table.lvp2.zst");
-        Self::from_paths(&model, &freq)
+        Self::from_paths_with_languages(&model, &freq, variant.languages())
     }
 
-    fn from_loaded(model: LoadedModel, freq: WordFreqTable) -> Result<Self, String> {
-        if model.sparse.langs != LANGUAGES.len() {
-            return Err(format!("model has {} languages, expected {}", model.sparse.langs, LANGUAGES.len()));
+    fn from_loaded(model: LoadedModel, freq: WordFreqTable, languages: &'static [&'static str]) -> Result<Self, String> {
+        if model.sparse.langs != languages.len() {
+            return Err(format!("model has {} languages, expected {}", model.sparse.langs, languages.len()));
         }
+        let freq = remap_freq_for_languages(freq, languages)?;
         let chunk = model.sparse.feat_mode & FEAT_CHUNK6 != 0;
         let (single, pairs, sentences) = if chunk { (30.0, 10.0, 0.5) } else { (12.0, 6.0, 0.25) };
-        Ok(Self { model, freq, freq_beta: single, freq_beta_pairs: pairs, freq_beta_sent: sentences })
+        Ok(Self { model, freq, languages, freq_beta: single, freq_beta_pairs: pairs, freq_beta_sent: sentences })
     }
 
     /// Load the compressed model and frequency-table artifacts from in-memory bytes.
     /// Both zstd-compressed and raw LVM2/LVP2/LVF2/LVFW buffers are accepted.
     pub fn from_bytes(model_zst: &[u8], freq_zst: &[u8]) -> Result<Self, String> {
+        Self::from_bytes_with_languages(model_zst, freq_zst, &LANGUAGES)
+    }
+
+    /// Like [`from_bytes`], but for a model whose label order is a subset/reordering of
+    /// the full 76-language frequency table. The frequency table is remapped automatically.
+    pub fn from_bytes_with_languages(
+        model_zst: &[u8],
+        freq_zst: &[u8],
+        languages: &'static [&'static str],
+    ) -> Result<Self, String> {
         let model = load_model_bundle_from_bytes(model_zst)?;
         let freq = load_word_freq_from_bytes(freq_zst)?;
-        Self::from_loaded(model, freq)
+        Self::from_loaded(model, freq, languages)
     }
 
     /// Load the artifacts embedded in this crate (`bundled` feature, enabled by default).
     #[cfg(feature = "bundled")]
     pub fn new() -> Result<Self, String> {
+        Self::new_variant(ModelVariant::Full76)
+    }
+
+    /// Load one of the bundled model variants (`bundled` feature).
+    #[cfg(feature = "bundled")]
+    pub fn new_variant(variant: ModelVariant) -> Result<Self, String> {
         let _ = lexicon::load_tech_tokens_from_str(include_str!("../data/tech_tokens.txt"));
-        Self::from_bytes(
-            include_bytes!("../artifacts/model.lvm2.zst"),
-            include_bytes!("../artifacts/freq_table.lvp2.zst"),
-        )
+        let model: &[u8] = match variant {
+            ModelVariant::Full76 => include_bytes!("../artifacts/model.lvm2.zst"),
+            ModelVariant::Fast54 => include_bytes!("../artifacts/variants/fast54/model.lvm2.zst"),
+        };
+        let freq: &[u8] = include_bytes!("../artifacts/freq_table.lvp2.zst");
+        Self::from_bytes_with_languages(model, freq, variant.languages())
     }
 
     pub fn from_paths(model_path: &Path, freq_path: &Path) -> Result<Self, String> {
+        Self::from_paths_with_languages(model_path, freq_path, &LANGUAGES)
+    }
+
+    pub fn from_paths_variant(model_path: &Path, freq_path: &Path, variant: ModelVariant) -> Result<Self, String> {
+        Self::from_paths_with_languages(model_path, freq_path, variant.languages())
+    }
+
+    fn from_paths_with_languages(
+        model_path: &Path,
+        freq_path: &Path,
+        languages: &'static [&'static str],
+    ) -> Result<Self, String> {
         let model = load_model_bundle(model_path)?;
         let freq = load_word_freq_table(freq_path)?;
-        Self::from_loaded(model, freq)
+        Self::from_loaded(model, freq, languages)
+    }
+
+    pub fn languages(&self) -> &'static [&'static str] {
+        self.languages
     }
 
     pub fn with_betas(mut self, single: f32, pairs: f32, sentences: f32) -> Self {
@@ -1577,7 +1686,7 @@ impl LanguageDetector {
                 self.model.aux_script,
             );
         }
-        let langs = LANGUAGES.len();
+        let langs = self.languages.len();
         let algo = &self.model.algo;
         let script = &self.model.script;
         let has_ws = t.as_bytes().iter().any(|&b| b == b' ' || b == b'\t' || b == b'\n');
@@ -1644,11 +1753,10 @@ impl LanguageDetector {
     }
 
     /// Fast argmax-only path: returns the best language without softmax confidence.
-    /// Fast argmax-only path: returns the best language without softmax confidence.
     pub fn detect_lang(&self, text: &str) -> Option<&'static str> {
         if text.is_empty() { return None; }
         let sc = self.raw_scores(text);
-        let langs = LANGUAGES.len();
+        let langs = self.languages.len();
         let mut best = 0usize;
         let mut best_v = sc[0];
         let mut any = best_v != 0.0;
@@ -1658,13 +1766,13 @@ impl LanguageDetector {
             if v > best_v { best_v = v; best = i; }
         }
         if !any { return None; }
-        Some(LANGUAGES[best])
+        Some(self.languages[best])
     }
 
     pub fn detect(&self, text: &str) -> Option<Detection> {
         if text.is_empty() { return None; }
         let sc = self.raw_scores(text);
-        let langs = LANGUAGES.len();
+        let langs = self.languages.len();
         if sc[..langs].iter().all(|&v| v == 0.0) { return None; }
         let mut best = 0usize;
         let mut best_v = sc[0];
@@ -1673,7 +1781,7 @@ impl LanguageDetector {
         }
         let exp_sum: f32 = sc[..langs].iter().map(|&v| (v - best_v).exp()).sum();
         Some(Detection {
-            language: LANGUAGES[best],
+            language: self.languages[best],
             score: best_v,
             confidence: 1.0 / exp_sum.max(1e-30),
         })
@@ -1682,12 +1790,12 @@ impl LanguageDetector {
     pub fn detect_all(&self, text: &str) -> Vec<Detection> {
         if text.is_empty() { return Vec::new(); }
         let sc = self.raw_scores(text);
-        let langs = LANGUAGES.len();
+        let langs = self.languages.len();
         if sc[..langs].iter().all(|&v| v == 0.0) { return Vec::new(); }
         let max = sc[..langs].iter().cloned().fold(f32::NEG_INFINITY, f32::max);
         let exp_sum: f32 = sc[..langs].iter().map(|&v| (v - max).exp()).sum();
         let mut out: Vec<Detection> = (0..langs).map(|i| Detection {
-            language: LANGUAGES[i],
+            language: self.languages[i],
             score: sc[i],
             confidence: (sc[i] - max).exp() / exp_sum.max(1e-30),
         }).collect();
@@ -1697,6 +1805,6 @@ impl LanguageDetector {
 
     pub fn scores(&self, text: &str) -> Vec<(&'static str, f32)> {
         let sc = self.raw_scores(text);
-        (0..LANGUAGES.len()).map(|i| (LANGUAGES[i], sc[i])).collect()
+        (0..self.languages.len()).map(|i| (self.languages[i], sc[i])).collect()
     }
 }
