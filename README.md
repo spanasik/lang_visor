@@ -1,4 +1,4 @@
-# lang_visor 0.0.3
+# lang_visor 0.0.4
 
 [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
 
@@ -25,7 +25,7 @@ fn main() -> Result<(), String> {
 smaller), disable default features and use `from_bytes` or `from_dir`:
 
 ```toml
-lang_visor = { version = "0.0.3", default-features = false }
+lang_visor = { version = "0.0.4", default-features = false }
 ```
 
 Available methods:
@@ -78,17 +78,17 @@ for memory measurement.
 
 | File | Size |
 |---|---:|
-| `artifacts/model.lvm2.zst` | 19,862,646 B (18.9 MiB) |
-| `artifacts/freq_table.lvp2.zst` | 29,607,397 B (28.2 MiB) |
-| **Total on disk** | **49,470,043 B (47.18 MiB)** |
+| `artifacts/model.lvm2.zst` | 16,197,849 B (15.45 MiB) |
+| `artifacts/freq_table.lvp2.zst` | 29,607,397 B (28.23 MiB) |
+| **Total on disk** | **45,805,246 B (43.68 MiB)** |
 
 - `model.lvm2.zst`: serialized `LVM2` (u8 cell counts, low/high byte planes of
-  entries, ScriptModel, CJK AlgoModel, aux parameters), compressed with
-  `zstd --ultra -22 --long=27 -T0`.
+  entries, ScriptModel, fast chunk feat_mode, aux parameters; CJK goes through
+  LLR, AlgoModel tables are empty), compressed with `zstd --ultra -22 --long=27 -T0`.
 - `freq_table.lvp2.zst`: `LVP2` (delta64 hashes in 8 byte-shuffled planes plus
   separate `k/lang/q` streams), compressed with the same zstd settings.
-- Load: ~350 ms total (model + frequency table); steady memory ~110 MB WS /
-  ~108 MB private, peak during load ~160 MB. This is a heap-resident detector:
+- Load: ~315 ms total (model ~138 ms + frequency table ~180 ms); steady memory
+  ~98 MB WS / ~101 MB private, peak during load ~146 MB. This is a heap-resident detector:
   it is not a good fit for tiny CLI or WASM targets. With `bundled` enabled the
   compressed artifacts (~47 MiB) are also embedded in the consuming binary.
 - `model.meta.json` and `freq_table.meta.json` contain format and size metadata.
@@ -106,21 +106,23 @@ Full zero-shot benchmark (`examples/eval.rs`, 224,583 rows, all 76 languages):
 
 | Metric | Value |
 |---|---:|
-| Overall | **90.0384%** |
-| Single words | 81.1102% |
-| Word pairs | 91.7869% |
-| Sentences | 97.0692% |
-| Correct / total | 202,211 / 224,583 |
-| Mean latency | 10.6 µs |
-| p50 / p95 / p99 | **3.8 / 39.6 / 54.7 µs** |
-| Total classify time | 2.374 s |
-| Load artifacts | ~350 ms |
+| Overall | **90.0567%** |
+| Single words | 81.1129% |
+| Word pairs | 91.8187% |
+| Sentences | 97.0891% |
+| Correct / total | 202,252 / 224,583 |
+| Mean latency | 6.9 µs |
+| p50 / p95 / p99 | **1.8 / 28.9 / 48.9 µs** |
+| Total classify time | 1.555 s |
+| Load artifacts | ~315 ms |
 
 v0.0.2 added prefetch-based two-phase LLR lookup, thread-local scratch buffers,
 ASCII feature extraction, `norm_exp == 1.0` fast path, script counts computed
-during lexing, and the `detect_lang()` fast path. v0.0.3 adds the bundled
+during lexing, and the `detect_lang()` fast path. v0.0.3 added the bundled
 `new()` constructor, `from_bytes()`, and refreshed cross-detector benchmarks.
-Accuracy and artifact sizes are unchanged.
+v0.0.4 switches the model to fast chunk/char-ngram features with the fast
+analyzer, token/frequency caches and a smaller artifact; accuracy improves to
+90.0567% and classification is ~1.5× faster than v0.0.3.
 
 ## Comparison with other detectors
 
@@ -128,22 +130,22 @@ All measurements below are on the same machine and the same
 `zeroshot_test.tsv` corpus (224,583 rows, 76 languages), single-threaded,
 excluding artifact loading unless noted.
 
-| Parameter | lingua-rs 1.8.0 (high-accuracy) | ELDC (a0301db) | lang_visor 0.0.3 |
+| Parameter | lingua-rs 1.8.0 (high-accuracy) | ELDC (a0301db) | lang_visor 0.0.4 |
 |---|---:|---:|---:|
-| Disk (models/executable) | ~290–300 MB | 23 MB (exe) | **47.18 MiB** |
-| Working Set | 165.9 MB | **29.1 MB** | 110.6 MB |
-| Private memory | **7.9 MB** | **5.0 MB** | 108.2 MB |
-| Total (224,583 rows) | 115.896 s | **0.139 s** | 2.374 s |
-| Mean latency | 516.1 µs | **0.62 µs*** | 10.6 µs |
-| p50 | 251.0 µs | n/a* | **3.8 µs** |
-| p95 | 2177.5 µs | n/a* | **39.6 µs** |
-| p99 | 3053.3 µs | n/a* | **54.7 µs** |
-| Throughput | ~1.9k rows/s | **~1.62M rows/s*** | ~94.6k rows/s |
+| Disk (models/executable) | ~290–300 MB | 23 MB (exe) | **43.68 MiB** |
+| Working Set | 165.9 MB | **29.1 MB** | 98.3 MB |
+| Private memory | **7.9 MB** | **5.0 MB** | 101.1 MB |
+| Total (224,583 rows) | 115.896 s | **0.139 s** | 1.555 s |
+| Mean latency | 516.1 µs | **0.62 µs*** | 6.9 µs |
+| p50 | 251.0 µs | n/a* | **1.8 µs** |
+| p95 | 2177.5 µs | n/a* | **28.9 µs** |
+| p99 | 3053.3 µs | n/a* | **48.9 µs** |
+| Throughput | ~1.9k rows/s | **~1.62M rows/s*** | ~144k rows/s |
 
 \* ELDC is a C CLI that reads one text per line and writes one language code per
 line; its total/mean/throughput are end-to-end batch numbers, so per-row
 p50/p95/p99 are not reported. ELDC is the fastest detector measured here
-(~17× faster than lang_visor 0.0.3 end-to-end), at the cost of narrower language
+(~11× faster than lang_visor 0.0.4 end-to-end), at the cost of narrower language
 coverage and a different label space (see below).
 
 Methodology: lang_visor numbers come from `examples/eval.rs` (TSV parsing,
@@ -158,11 +160,11 @@ accuracy reports):
 
 | Detector | Rows | Labels | Overall | Single | Pairs | Sentences |
 |---|---:|---:|---:|---:|---:|---:|
-| lang_visor 0.0.3 | 224,583 | 76/76 | **90.0384%** | 81.1102% | 91.7869% | 97.0692% |
+| lang_visor 0.0.4 | 224,583 | 76/76 | **90.0567%** | 81.1129% | 91.8187% | 97.0891% |
 | lingua-rs 1.8.0 (high-accuracy) | 221,852 | 75/76 (`lb` unsupported) | 86.2836% | 73.7930% | 88.8919% | 95.9950% |
-| lang_visor 0.0.3 on lingua's 75 | 221,852 | 75 | 90.0560% | 81.2071% | 91.8091% | 97.0310% |
+| lang_visor 0.0.4 on lingua's 75 | 221,852 | 75 | 90.0718% | — | — | — |
 | ELDC (a0301db) | 159,781 | 54/76 overlap | 91.5722% | 82.2058% | 93.4829% | 98.9931% |
-| lang_visor 0.0.3 on ELDC's 54 | 159,781 | 54 | 90.9144% | 82.8412% | 92.8879% | 96.9812% |
+| lang_visor 0.0.4 on ELDC's 54 | 159,781 | 54 | 91.0071% | — | — | — |
 
 ELDC supports 60 languages, of which 54 overlap with our 76; in particular
 `id`, `bs`, and `nn` are absent, and Norwegian is a single `no` class. Counting

@@ -219,6 +219,101 @@ fn bigram_feature_hash(a: &str, b: &str) -> u64 {
     h
 }
 
+const FEAT_CHUNK6: u32 = 1 << 20;
+const FEAT_CHUNK_WORD: u32 = 1 << 21;
+const FEAT_CHUNK_TRI: u32 = 1 << 22;
+const FEAT_CHUNK_LONGTRI: u32 = 1 << 23;
+const FEAT_CHUNK_HEXA: u32 = FEAT_CHUNK_LONGTRI;
+const FEAT_CHUNK_BIGRAM: u32 = 1 << 24;
+const FEAT_CHUNK_CJK: u32 = 1 << 25;
+const FEAT_CHUNK_BI: u32 = 1 << 26;
+const FEAT_CHUNK_UNI: u32 = 1 << 27;
+const FEAT_CHUNK_QUAD: u32 = 1 << 28;
+const FEAT_CHUNK_WORD4: u32 = 1 << 29;
+const FEAT_CHUNK_PENTA: u32 = 1 << 30;
+const FEAT_CHUNK_AFFIX2: u32 = 1 << 31;
+
+/// ELDC-style byte-6-gram keys: a short word is one space-padded key,
+/// a long word is split into 6-byte chunks with space-padded ends.
+fn token_chunk6_features(token: &str, padded: &mut Vec<u8>, out: &mut Vec<u64>, mode: u32) {
+    out.clear();
+    let bytes = token.as_bytes();
+    let n = bytes.len();
+    if n == 0 { return; }
+    let mut k = [0u8; 8];
+    if n <= 6 {
+        k[0] = b' ';
+        k[1..1 + n].copy_from_slice(bytes);
+        k[1 + n] = b' ';
+        out.push(u64::from_le_bytes(k));
+    } else {
+        k[0] = b' ';
+        k[1..7].copy_from_slice(&bytes[..6]);
+        out.push(u64::from_le_bytes(k));
+        let mut j = 6usize;
+        while j + 6 < n {
+            let mut mid = [0u8; 8];
+            mid[..6].copy_from_slice(&bytes[j..j + 6]);
+            out.push(u64::from_le_bytes(mid));
+            j += 6;
+        }
+        let mut tail = [0u8; 8];
+        tail[..6].copy_from_slice(&bytes[n - 6..]);
+        tail[6] = b' ';
+        out.push(u64::from_le_bytes(tail));
+    }
+    if mode & FEAT_CHUNK_WORD != 0 {
+        out.push(hash_tagged_bytes(1, bytes));
+    }
+    if mode & FEAT_CHUNK_WORD4 != 0 {
+        let h = hash_tagged_bytes(1, bytes);
+        out.push(h); out.push(h); out.push(h); out.push(h);
+    }
+    let tri = mode & FEAT_CHUNK_TRI != 0 || (mode & FEAT_CHUNK_LONGTRI != 0 && n > 6);
+    let bi = mode & FEAT_CHUNK_BI != 0;
+    let uni = mode & FEAT_CHUNK_UNI != 0;
+    let quad = mode & FEAT_CHUNK_QUAD != 0;
+    let penta = mode & FEAT_CHUNK_PENTA != 0;
+    let hexa = mode & FEAT_CHUNK_HEXA != 0;
+    let affix2 = mode & FEAT_CHUNK_AFFIX2 != 0;
+    if tri || bi || uni || quad || penta || hexa {
+        padded.clear();
+        padded.push(b'^');
+        padded.extend_from_slice(bytes);
+        padded.push(b'$');
+        let push_n = |out: &mut Vec<u64>, tag: u8, n: usize| {
+            for w in padded.windows(n) {
+                let h = hash_tagged_bytes(tag, w);
+                out.push(h);
+                if affix2 && (w[0] == b'^' || w[n - 1] == b'$') { out.push(h); }
+            }
+        };
+        if uni { for w in padded.windows(1) { out.push(hash_tagged_bytes(2, w)); } }
+        if bi && padded.len() >= 2 { push_n(out, 3, 2); }
+        if tri && padded.len() >= 3 { push_n(out, 4, 3); }
+        if quad && padded.len() >= 4 { push_n(out, 5, 4); }
+        if penta && padded.len() >= 5 { push_n(out, 6, 5); }
+        if hexa && padded.len() >= 6 { push_n(out, 7, 6); }
+    }
+    if mode & FEAT_CHUNK_CJK != 0 && !token.is_ascii() && token.chars().any(is_cjk) {
+        let chars: Vec<char> = token.chars().collect();
+        let mut i = 0usize;
+        while i < chars.len() {
+            if is_cjk(chars[i]) {
+                let st = i;
+                while i < chars.len() && is_cjk(chars[i]) { i += 1; }
+                let run = &chars[st..i];
+                for &c in run { out.push(hash_tagged(5, &[c])); }
+                for w in run.windows(2) { out.push(hash_tagged(6, w)); }
+                for w in run.windows(3) { out.push(hash_tagged(7, w)); }
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+
 #[inline(always)]
 fn feature_max_n(feat_mode: u32) -> usize {
     if feat_mode & 64 != 0 {
@@ -382,7 +477,9 @@ fn prefetch_read<T>(p: *const T) {
     }
 }
 
-#[derive(Default)]
+const TOK_CACHE_SIZE: usize = 16384;
+const TOK_CACHE_MASK: usize = TOK_CACHE_SIZE - 1;
+
 struct LlrScratch {
     chars: Vec<char>,
     padded_chars: Vec<char>,
@@ -393,21 +490,216 @@ struct LlrScratch {
     starts: Vec<u32>,
     ends: Vec<u32>,
     mfacs: Vec<f32>,
+    tok_keys: Vec<u64>,
+    tok_totals: Vec<u32>,
+    tok_vecs: Vec<f32>,
+    tok_langs: usize,
+    tok_off_ptr: usize,
+    tok_ent_ptr: usize,
+    ck_keys: Vec<u64>,
+    ck_vecs: Vec<f32>,
+    ck_langs: usize,
+    ck_off_ptr: usize,
+    ck_ent_ptr: usize,
+}
+
+impl LlrScratch {
+    fn new() -> Self {
+        Self {
+            chars: Vec::with_capacity(32),
+            padded_chars: Vec::with_capacity(40),
+            padded_bytes: Vec::with_capacity(44),
+            hashes: Vec::with_capacity(64),
+            mults: Vec::with_capacity(64),
+            cells: Vec::with_capacity(64),
+            starts: Vec::with_capacity(64),
+            ends: Vec::with_capacity(64),
+            mfacs: Vec::with_capacity(64),
+            tok_keys: Vec::new(),
+            tok_totals: Vec::new(),
+            tok_vecs: Vec::new(),
+            tok_langs: 0,
+            tok_off_ptr: 0,
+            tok_ent_ptr: 0,
+            ck_keys: Vec::new(),
+            ck_vecs: Vec::new(),
+            ck_langs: 0,
+            ck_off_ptr: 0,
+            ck_ent_ptr: 0,
+        }
+    }
+
+    fn ensure_ck_cache(&mut self, langs: usize, off_ptr: usize, ent_ptr: usize) {
+        if self.ck_keys.len() != TOK_CACHE_SIZE
+            || self.ck_langs != langs
+            || self.ck_off_ptr != off_ptr
+            || self.ck_ent_ptr != ent_ptr
+        {
+            self.ck_keys = vec![0u64; TOK_CACHE_SIZE];
+            self.ck_vecs = vec![0.0f32; TOK_CACHE_SIZE * langs];
+            self.ck_langs = langs;
+            self.ck_off_ptr = off_ptr;
+            self.ck_ent_ptr = ent_ptr;
+        }
+    }
+
+    fn ensure_tok_cache(&mut self, langs: usize, off_ptr: usize, ent_ptr: usize) {
+        if self.tok_keys.len() != TOK_CACHE_SIZE
+            || self.tok_langs != langs
+            || self.tok_off_ptr != off_ptr
+            || self.tok_ent_ptr != ent_ptr
+        {
+            self.tok_keys = vec![0u64; TOK_CACHE_SIZE];
+            self.tok_totals = vec![0u32; TOK_CACHE_SIZE];
+            self.tok_vecs = vec![0.0f32; TOK_CACHE_SIZE * langs];
+            self.tok_langs = langs;
+            self.tok_off_ptr = off_ptr;
+            self.tok_ent_ptr = ent_ptr;
+        }
+    }
 }
 
 thread_local! {
-    static LLR_SCRATCH: RefCell<LlrScratch> = RefCell::new(LlrScratch {
-        chars: Vec::with_capacity(32),
-        padded_chars: Vec::with_capacity(40),
-        padded_bytes: Vec::with_capacity(44),
-        hashes: Vec::with_capacity(64),
-        mults: Vec::with_capacity(64),
-        cells: Vec::with_capacity(64),
-        starts: Vec::with_capacity(64),
-        ends: Vec::with_capacity(64),
-        mfacs: Vec::with_capacity(64),
-    });
+    static LLR_SCRATCH: RefCell<LlrScratch> = RefCell::new(LlrScratch::new());
 }
+
+
+
+struct FastTok {
+    start: u32,
+    end: u32,
+    hash: u64,
+    weight: f32,
+}
+
+struct FastAnalysis {
+    lower: String,
+    toks: Vec<FastTok>,
+    script_counts: [u32; SCRIPT_COUNT],
+    script_total: u32,
+}
+
+thread_local! {
+    static FAST_POOL: RefCell<Vec<(String, Vec<FastTok>)>> = const { RefCell::new(Vec::new()) };
+}
+const FAST_POOL_MAX: usize = 8;
+
+impl Drop for FastAnalysis {
+    fn drop(&mut self) {
+        let lower = std::mem::take(&mut self.lower);
+        let toks = std::mem::take(&mut self.toks);
+        let _ = FAST_POOL.try_with(|pool| {
+            if let Ok(mut pool) = pool.try_borrow_mut() {
+                if pool.len() < FAST_POOL_MAX { pool.push((lower, toks)); }
+            }
+        });
+    }
+}
+
+impl FastAnalysis {
+    #[inline]
+    fn len(&self) -> usize { self.toks.len() }
+    #[inline]
+    fn token(&self, i: usize) -> &str {
+        let t = &self.toks[i];
+        &self.lower[t.start as usize..t.end as usize]
+    }
+    #[inline]
+    fn hash(&self, i: usize) -> u64 { self.toks[i].hash }
+    #[inline]
+    fn weight(&self, i: usize) -> f32 { self.toks[i].weight }
+}
+
+#[inline(always)]
+fn fast_ascii_letter(b: u8) -> bool { (b | 0x20).wrapping_sub(b'a') < 26 }
+#[inline(always)]
+fn fast_ascii_token_byte(b: u8) -> bool { b == b'_' || b.wrapping_sub(b'0') < 10 || fast_ascii_letter(b) }
+#[inline(always)]
+fn fast_hash_byte(h: &mut u64, b: u8) { *h ^= b as u64; *h = h.wrapping_mul(0x100000001b3); }
+
+fn analyze_fast(text: &str) -> FastAnalysis {
+    let (mut lower, mut toks) = FAST_POOL
+        .try_with(|pool| pool.borrow_mut().pop())
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| (String::new(), Vec::new()));
+    lower.clear();
+    toks.clear();
+    lower.reserve(text.len());
+    toks.reserve(text.len() / 4 + 4);
+    let mut script_counts = [0u32; SCRIPT_COUNT];
+    let mut script_total = 0u32;
+    let mut start: Option<u32> = None;
+    let mut cur_hash = 0u64;
+    if text.is_ascii() {
+        lower.push_str(text);
+        lower.make_ascii_lowercase();
+        for (idx, &b) in lower.as_bytes().iter().enumerate() {
+            if fast_ascii_letter(b) {
+                script_counts[0] += 1;
+                script_total += 1;
+            }
+            if fast_ascii_token_byte(b) {
+                if start.is_none() {
+                    start = Some(idx as u32);
+                    cur_hash = 0xcbf29ce484222325;
+                }
+                fast_hash_byte(&mut cur_hash, b);
+            } else if let Some(st) = start.take() {
+                let tok = &lower[st as usize..idx];
+                let weight = if lexicon::is_tech_token_hashed(tok, cur_hash) { 0.15 } else { 1.0 };
+                toks.push(FastTok { start: st, end: idx as u32, hash: cur_hash, weight });
+            }
+        }
+        if let Some(st) = start.take() {
+            let tok = &lower[st as usize..];
+            let weight = if lexicon::is_tech_token_hashed(tok, cur_hash) { 0.15 } else { 1.0 };
+            toks.push(FastTok { start: st, end: lower.len() as u32, hash: cur_hash, weight });
+        }
+    } else {
+        for c in text.chars().chain(std::iter::once(' ')) {
+            if c.is_alphabetic() {
+                script_counts[script_of(c)] += 1;
+                script_total += 1;
+            }
+            let is_token = if c.is_ascii() {
+                c == '_' || c.is_ascii_alphanumeric()
+            } else {
+                c == '_' || c.is_alphanumeric()
+            };
+            if is_token {
+                if start.is_none() {
+                    start = Some(lower.len() as u32);
+                    cur_hash = 0xcbf29ce484222325;
+                }
+                if c == '_' {
+                    lower.push('_');
+                    fast_hash_byte(&mut cur_hash, b'_');
+                } else if c.is_ascii() {
+                    let lc = c.to_ascii_lowercase();
+                    lower.push(lc);
+                    fast_hash_byte(&mut cur_hash, lc as u8);
+                } else if c.is_lowercase() || c.is_numeric() {
+                    lower.push(c);
+                    let mut buf = [0u8; 4];
+                    for &b in c.encode_utf8(&mut buf).as_bytes() { fast_hash_byte(&mut cur_hash, b); }
+                } else {
+                    for lc in c.to_lowercase() {
+                        lower.push(lc);
+                        let mut buf = [0u8; 4];
+                        for &b in lc.encode_utf8(&mut buf).as_bytes() { fast_hash_byte(&mut cur_hash, b); }
+                    }
+                }
+            } else if let Some(st) = start.take() {
+                let tok = &lower[st as usize..];
+                let weight = if lexicon::is_tech_token_hashed(tok, cur_hash) { 0.15 } else { 1.0 };
+                toks.push(FastTok { start: st, end: lower.len() as u32, hash: cur_hash, weight });
+            }
+        }
+    }
+    FastAnalysis { lower, toks, script_counts, script_total }
+}
+
 
 struct AlgoModel {
     langs: usize,
@@ -484,6 +776,94 @@ struct SparseLlrModel {
 impl SparseLlrModel {
     fn model_bytes(&self) -> usize {
         self.langs * 4 + self.offsets.len() + self.entries.len() * 2
+    }
+
+    fn classify_fast(&self, fa: &FastAnalysis, script: &ScriptModel,
+                     llr_scale: f32, script_weight: f32) -> [f32; MAX_LANGS] {
+        let mut out = [0.0f32; MAX_LANGS];
+        if fa.len() == 0 { return out; }
+        LLR_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let scratch = &mut *scratch;
+            const SHIFT: u32 = 7;
+            const LANG_MASK: u32 = (1 << SHIFT) - 1;
+            let mut scores = [0.0f32; MAX_LANGS];
+            let mut wsum = 0.0f32;
+            let mut bias_scale = 0.0f32;
+            let langs = self.langs;
+            let off_ptr = self.offsets.as_ptr();
+            let ent_ptr = self.entries.as_ptr();
+            scratch.ensure_ck_cache(langs, off_ptr as usize, ent_ptr as usize);
+            for i in 0..fa.len() {
+                let token = fa.token(i);
+                let weight = fa.weight(i);
+                let mut th = fa.hash(i);
+                if th == 0 { th = 1; }
+                let cache_idx = (th as usize) & TOK_CACHE_MASK;
+                if scratch.ck_keys[cache_idx] == th {
+                    let base = cache_idx * langs;
+                    for l in 0..langs { scores[l] += weight * scratch.ck_vecs[base + l]; }
+                    bias_scale += weight * self.norm_scale;
+                    wsum += weight;
+                    continue;
+                }
+                token_chunk6_features(token, &mut scratch.padded_bytes, &mut scratch.hashes, self.feat_mode);
+                if scratch.hashes.is_empty() { continue; }
+                let f = scratch.hashes.len() as f32;
+                let norm = self.norm_scale / f;
+                let base = cache_idx * langs;
+                for l in 0..langs { scratch.ck_vecs[base + l] = 0.0; }
+                scratch.cells.clear();
+                scratch.starts.clear();
+                scratch.ends.clear();
+                for &hash in &scratch.hashes {
+                    scratch.cells.push(point_hash(hash, self.w, self.h, SALT));
+                }
+                let nfeat = scratch.cells.len();
+                let ent_len = self.entries.len();
+                const PF: usize = 8;
+                for idx in 0..nfeat {
+                    if idx + PF < nfeat {
+                        let c = scratch.cells[idx + PF] as usize;
+                        prefetch_read(unsafe { off_ptr.add(c * 3) });
+                    }
+                    let cell = scratch.cells[idx] as usize;
+                    let start = u24_at(&self.offsets, cell);
+                    let end = u24_at(&self.offsets, cell + 1);
+                    scratch.starts.push(start as u32);
+                    scratch.ends.push(end as u32);
+                    if start < ent_len {
+                        prefetch_read(unsafe { ent_ptr.add(start) });
+                    }
+                }
+                for idx in 0..nfeat {
+                    let start = scratch.starts[idx] as usize;
+                    let end = scratch.ends[idx] as usize;
+                    for &entry in &self.entries[start..end] {
+                        let e = entry as u32;
+                        let lang = (e & LANG_MASK) as usize;
+                        let adj = (e >> SHIFT) as f32;
+                        scratch.ck_vecs[base + lang] += adj * norm;
+                    }
+                }
+                scratch.ck_keys[cache_idx] = th;
+                for l in 0..langs { scores[l] += weight * scratch.ck_vecs[base + l]; }
+                bias_scale += weight * self.norm_scale;
+                wsum += weight;
+            }
+            if wsum > 0.0 {
+                let inv = 1.0 / wsum;
+                let bscale = bias_scale * inv;
+                for l in 0..langs {
+                    out[l] = scores[l] * inv + self.lang_bias[l] * bscale;
+                }
+            }
+        });
+        if (llr_scale - 1.0).abs() > 1e-6 {
+            for l in 0..self.langs { out[l] *= llr_scale; }
+        }
+        script.add_scores_counts(&fa.script_counts, fa.script_total, &mut out, script_weight);
+        out
     }
 
     fn llr_scores_from_an(&self, an: &LexAnalysis) -> [f32; MAX_LANGS] {
@@ -692,6 +1072,140 @@ impl WordFreqTable {
         }
     }
 }
+
+const FREQ_CACHE_SIZE: usize = 16384;
+const FREQ_CACHE_MASK: usize = FREQ_CACHE_SIZE - 1;
+
+#[derive(Clone, Copy)]
+struct FreqCacheSlot {
+    key: u64,
+    len: u8,
+    entries: [(u8, i8); 8],
+}
+
+impl Default for FreqCacheSlot {
+    fn default() -> Self {
+        Self { key: 0, len: 0, entries: [(0, 0); 8] }
+    }
+}
+
+enum FreqLook {
+    None,
+    Inline { len: usize, entries: [(u8, i8); 8] },
+    Lookup,
+}
+
+thread_local! {
+    static FREQ_CACHE: RefCell<Vec<FreqCacheSlot>> = RefCell::new(vec![FreqCacheSlot::default(); FREQ_CACHE_SIZE]);
+}
+
+#[inline]
+fn freq_lookup_cached(table: &WordFreqTable, key: u64) -> FreqLook {
+    let key = if key == 0 { 1 } else { key };
+    let idx = (key as usize) & FREQ_CACHE_MASK;
+    FREQ_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        let slot = &mut cache[idx];
+        if slot.key == key {
+            let len = slot.len as usize;
+            if len == 255 {
+                return FreqLook::Lookup;
+            }
+            if len == 0 {
+                return FreqLook::None;
+            }
+            let mut entries = [(0u8, 0i8); 8];
+            entries[..len].copy_from_slice(&slot.entries[..len]);
+            return FreqLook::Inline { len, entries };
+        }
+        match table.get(key) {
+            None => {
+                slot.key = key;
+                slot.len = 0;
+                FreqLook::None
+            }
+            Some(es) if es.len() <= 8 => {
+                slot.key = key;
+                slot.len = es.len() as u8;
+                slot.entries[..es.len()].copy_from_slice(es);
+                let mut entries = [(0u8, 0i8); 8];
+                entries[..es.len()].copy_from_slice(es);
+                FreqLook::Inline { len: es.len(), entries }
+            }
+            Some(_) => {
+                slot.key = key;
+                slot.len = 255;
+                FreqLook::Lookup
+            }
+        }
+    })
+}
+
+#[inline]
+fn classify_fast_full(
+    sm: &SparseLlrModel,
+    script: &ScriptModel,
+    freq_table: &WordFreqTable,
+    t: &str,
+    freq_beta: f32,
+    freq_beta_pairs: f32,
+    freq_beta_sent: f32,
+    aux_scale: f32,
+    aux_script: f32,
+) -> [f32; MAX_LANGS] {
+    let fa = analyze_fast(t);
+    let mut sc = sm.classify_fast(&fa, script, aux_scale, aux_script);
+    let has_ws = t.as_bytes().iter().any(|&b| b == b' ' || b == b'\t' || b == b'\n');
+    if !has_ws {
+        let owned;
+        let key: &str = if fa.len() == 1 && fa.lower.len() == t.len() {
+            fa.lower.as_str()
+        } else {
+            owned = t.trim().to_lowercase();
+            owned.as_str()
+        };
+        let kh = if fa.len() == 1 && fa.lower.len() == t.len() { fa.hash(0) } else { freq_word_hash(key) };
+        let mut apply = |es: &[(u8, i8)]| {
+            let mut q = [-4.0f32; MAX_LANGS];
+            for &(li, q8) in es {
+                if (li as usize) < sm.langs { q[li as usize] = (q8 as f32) / 127.0 * 4.0; }
+            }
+            for l in 0..sm.langs { sc[l] += freq_beta * q[l]; }
+        };
+        match freq_lookup_cached(freq_table, kh) {
+            FreqLook::None => {}
+            FreqLook::Inline { len, entries } => apply(&entries[..len]),
+            FreqLook::Lookup => { if let Some(es) = freq_table.get(kh) { apply(es); } }
+        }
+    } else {
+        let mut sum_q = [0.0f32; MAX_LANGS];
+        let mut matched = 0usize;
+        let mut apply = |es: &[(u8, i8)]| {
+            for &(li, q8) in es {
+                if (li as usize) < sm.langs {
+                    sum_q[li as usize] += (q8 as f32) / 127.0 * 4.0 + 4.0;
+                }
+            }
+            matched += 1;
+        };
+        for i in 0..fa.len() {
+            let kh = fa.hash(i);
+            match freq_lookup_cached(freq_table, kh) {
+                FreqLook::None => {}
+                FreqLook::Inline { len, entries } => apply(&entries[..len]),
+                FreqLook::Lookup => { if let Some(es) = freq_table.get(kh) { apply(es); } }
+            }
+        }
+        if matched > 0 && fa.len() > 0 {
+            let beta = if fa.len() <= 2 { freq_beta_pairs } else { freq_beta_sent };
+            let scale = beta / fa.len() as f32;
+            let base = -(matched as f32) * 4.0;
+            for l in 0..sm.langs { sc[l] += (sum_q[l] + base) * scale; }
+        }
+    }
+    sc
+}
+
 
 fn parse_lvp2_stream<R: std::io::Read>(rd: &mut R, source: &str) -> Result<WordFreqTable, String> {
     let mut hdr = [0u8; 16];
@@ -1014,7 +1528,9 @@ impl LanguageDetector {
         if model.sparse.langs != LANGUAGES.len() {
             return Err(format!("model has {} languages, expected {}", model.sparse.langs, LANGUAGES.len()));
         }
-        Ok(Self { model, freq, freq_beta: 12.0, freq_beta_pairs: 6.0, freq_beta_sent: 0.25 })
+        let chunk = model.sparse.feat_mode & FEAT_CHUNK6 != 0;
+        let (single, pairs, sentences) = if chunk { (30.0, 10.0, 0.5) } else { (12.0, 6.0, 0.25) };
+        Ok(Self { model, freq, freq_beta: single, freq_beta_pairs: pairs, freq_beta_sent: sentences })
     }
 
     /// Load the compressed model and frequency-table artifacts from in-memory bytes.
@@ -1047,8 +1563,21 @@ impl LanguageDetector {
 
     fn raw_scores(&self, t: &str) -> [f32; MAX_LANGS] {
         if t.is_empty() { return [0.0f32; MAX_LANGS]; }
-        let langs = LANGUAGES.len();
         let sm = &self.model.sparse;
+        if sm.feat_mode & FEAT_CHUNK6 != 0 {
+            return classify_fast_full(
+                sm,
+                &self.model.script,
+                &self.freq,
+                t,
+                self.freq_beta,
+                self.freq_beta_pairs,
+                self.freq_beta_sent,
+                self.model.aux_scale,
+                self.model.aux_script,
+            );
+        }
+        let langs = LANGUAGES.len();
         let algo = &self.model.algo;
         let script = &self.model.script;
         let has_ws = t.as_bytes().iter().any(|&b| b == b' ' || b == b'\t' || b == b'\n');

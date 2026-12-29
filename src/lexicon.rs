@@ -243,7 +243,7 @@ pub fn is_tech_token(token: &str) -> bool {
 }
 
 #[inline(always)]
-fn is_tech_token_hashed(token: &str, key: u64) -> bool {
+pub fn is_tech_token_hashed(token: &str, key: u64) -> bool {
     if structurally_tech(token) {
         return true;
     }
