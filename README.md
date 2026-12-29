@@ -1,4 +1,4 @@
-# lang_visor 0.0.5
+# lang_visor 0.0.6
 
 [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
 
@@ -25,7 +25,7 @@ fn main() -> Result<(), String> {
 smaller), disable default features and use `from_bytes` or `from_dir`:
 
 ```toml
-lang_visor = { version = "0.0.5", default-features = false }
+lang_visor = { version = "0.0.6", default-features = false }
 ```
 
 Available methods:
@@ -50,7 +50,7 @@ Available methods:
   without softmax confidence; returns `None` for empty/tech-only input.
 - `detect_all(&self, text) -> Vec<Detection>` — all 76 languages sorted by score.
 - `scores(&self, text) -> Vec<(&'static str, f32)>` — raw logits per language.
-- `with_betas(single, pairs, sentences)` — override frequency-reranker weights.
+- `with_betas(single, pairs, sentences)` — override frequency-reranker weights (for fast chunk models the sentence weight defaults to `0.0`, which disables sentence-level frequency lookups; pass a non-zero value to re-enable them).
 - `languages(&self) -> &'static [&'static str]` — languages supported by the
   loaded detector (`LANGUAGES` or `LANGUAGES_FAST`).
 
@@ -141,15 +141,15 @@ Full zero-shot benchmark (`examples/eval.rs`, 224,583 rows, all 76 languages):
 
 | Metric | Value |
 |---|---:|
-| Overall | **90.0567%** |
-| Single words | 81.1129% |
-| Word pairs | 91.8187% |
-| Sentences | 97.0891% |
-| Correct / total | 202,252 / 224,583 |
-| Mean latency | 6.9 µs |
-| p50 / p95 / p99 | **1.8 / 28.9 / 48.9 µs** |
-| Total classify time | 1.555 s |
-| Load artifacts | ~315 ms |
+| Overall | **90.0273%** |
+| Single words | 81.1143% |
+| Word pairs | 91.7961% |
+| Sentences | 97.0226% |
+| Correct / total | 202,186 / 224,583 |
+| Mean latency | 5.1 µs |
+| p50 / p95 / p99 | **1.3 / 21.4 / 33.1 µs** |
+| Total classify time | 1.148 s |
+| Load artifacts | ~340–390 ms |
 
 v0.0.2 added prefetch-based two-phase LLR lookup, thread-local scratch buffers,
 ASCII feature extraction, `norm_exp == 1.0` fast path, script counts computed
@@ -160,6 +160,13 @@ analyzer, token/frequency caches and a smaller artifact; accuracy improves to
 90.0567% and classification is ~1.5× faster than v0.0.3.
 v0.0.5 adds the bundled `Fast54` variant (54 ELDC-overlap languages, 2.63 MiB
 model, 93.1876% on its 54-language subset, ~4.1 µs mean).
+v0.0.6 speeds up the fast path substantially: one-pass ASCII/Unicode analyzer
+with a packed BMP character table, precomputed token `all_letters` + 1024-bit
+tech-token filter, stack accumulation on LLR misses and a compact frequency
+table with inline single-entry rows. The sentence-level frequency reranker is
+disabled by default (configurable via `with_betas`), cutting model latency to
+~5.1 µs (Full76) / ~1.9 µs (Fast54); accuracy is 90.0273% (Full76) and
+93.1469% (Fast54).
 
 ### Fast54 variant
 
@@ -167,18 +174,19 @@ On the 54-language ELDC-overlap subset of the same test set (159,781 rows):
 
 | Metric | Fast54 |
 |---|---:|
-| Overall | **93.1876%** |
-| Single words | 85.2755% |
-| Word pairs | 94.9714% |
-| Sentences | 99.2848% |
-| Mean latency | 4.1 µs |
-| p50 / p95 / p99 | **1.3 / 15.9 / 32.1 µs** |
-| Total classify time | 0.662 s |
-| Load artifacts | ~259 ms (includes freq remap) |
+| Overall | **93.1469%** |
+| Single words | 85.2774% |
+| Word pairs | 94.9117% |
+| Sentences | 99.2208% |
+| Mean latency | 1.9 µs |
+| p50 / p95 / p99 | **0.8 / 6.4 / 9.4 µs** |
+| Total classify time | 0.306 s |
+| Load artifacts | ~270–300 ms (includes freq remap) |
 
-On the same 54-language subset, the full 76-language model scores 91.0071% and
-ELDC scores 91.5722%. Fast54 is also ~1.6× faster per call than Full76 and its
-model file is 2.63 MiB vs 15.45 MiB (shared frequency table stays 28.23 MiB).
+On the same 54-language subset, the full 76-language model scores 90.9676% and
+ELDC scores 91.5722%. Fast54 is also ~2.7× faster per call than Full76 (1.9 vs
+5.1 µs mean) and its model file is 2.63 MiB vs 15.45 MiB (shared frequency
+table stays 28.23 MiB).
 
 ## Comparison with other detectors
 
@@ -186,26 +194,27 @@ All measurements below are on the same machine and the same
 `zeroshot_test.tsv` corpus (224,583 rows, 76 languages), single-threaded,
 excluding artifact loading unless noted.
 
-| Parameter | lingua-rs 1.8.0 | ELDC (a0301db) | LangIdentify lite | LangIdentify full | CLD3 (b48dc46) | lang_visor 0.0.5 Full76 | lang_visor 0.0.5 Fast54† |
+| Parameter | lingua-rs 1.8.0 | ELDC (a0301db) | LangIdentify lite | LangIdentify full | CLD3 (b48dc46) | lang_visor 0.0.6 Full76 | lang_visor 0.0.6 Fast54† |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Disk (model + shared freq) | ~290–300 MB | 23 MB (exe) | 25 MB (exe) | 97 MB (exe) | **0.6 MB (exe)** | 43.68 MiB | 30.86 MiB |
-| Working Set | 165.9 MB | 29.1 MB | 206.4 MB | 1880.2 MB | **8.6 MB** | 98.3 MB | 90.7 MB |
-| Private memory | 7.9 MB | 5.0 MB | 183.6 MB | 1842.1 MB | **4.4 MB** | 101.1 MB | 75.1 MB |
-| Total classify | 115.896 s | **0.139 s** | 1.07–1.12 s | 1.35–1.38 s | 7.150 s | 1.555 s | 0.662 s† |
-| Mean latency | 516.1 µs | **0.62 µs*** | 4.8–5.0 µs | 6.0–6.2 µs | 31.84 µs | 6.9 µs | **4.1 µs†** |
-| p50 | 251.0 µs | n/a* | 1.9–2.0 µs | 2.3 µs | 19.1 µs | 1.8 µs | **1.3 µs†** |
-| p95 | 2177.5 µs | n/a* | 19.2–20.2 µs | 25.0–25.6 µs | 82.7 µs | 28.9 µs | **15.9 µs†** |
-| p99 | 3053.3 µs | n/a* | 28.3–29.6 µs | 37.2–38.3 µs | 107.3 µs | 48.9 µs | **32.1 µs†** |
-| Throughput | ~1.9k rows/s | **~1.62M rows/s*** | ~200–210k rows/s | ~163–166k rows/s | ~31k rows/s | ~144k rows/s | **~241k rows/s†** |
+| Working Set | 165.9 MB | 29.1 MB | 206.4 MB | 1880.2 MB | **8.6 MB** | 90.2 MB | 52.5 MB |
+| Private memory | 7.9 MB | 5.0 MB | 183.6 MB | 1842.1 MB | **4.4 MB** | 94.4 MB | 54.6 MB |
+| Total classify | 115.896 s | **0.139 s** | 1.07–1.12 s | 1.35–1.38 s | 7.150 s | 1.148 s | 0.306 s† |
+| Mean latency | 516.1 µs | **0.62 µs*** | 4.8–5.0 µs | 6.0–6.2 µs | 31.84 µs | 5.1 µs | **1.9 µs†** |
+| p50 | 251.0 µs | n/a* | 1.9–2.0 µs | 2.3 µs | 19.1 µs | 1.3 µs | **0.8 µs†** |
+| p95 | 2177.5 µs | n/a* | 19.2–20.2 µs | 25.0–25.6 µs | 82.7 µs | 21.4 µs | **6.4 µs†** |
+| p99 | 3053.3 µs | n/a* | 28.3–29.6 µs | 37.2–38.3 µs | 107.3 µs | 33.1 µs | **9.4 µs†** |
+| Throughput | ~1.9k rows/s | **~1.62M rows/s*** | ~200–210k rows/s | ~163–166k rows/s | ~31k rows/s | ~196k rows/s | ~522k rows/s† |
 
 \* ELDC is a C CLI that reads one text per line and writes one language code per
 line; its total/mean/throughput are end-to-end batch numbers, so per-row
 p50/p95/p99 are not reported. ELDC speed in the table is on the full 224,583-row
 corpus; on the same 54-language subset used for Fast54 (159,781 rows) its CLI
 measured a median of **0.103 s** (~0.65 µs/row, ~1.55M rows/s) across three
-runs (accuracy 91.5722% there). ELDC is the fastest detector measured here
-(~11× faster than lang_visor 0.0.5 on the full 224k corpus), at the cost of
-narrower language coverage and a different label space (see below).
+runs (accuracy 91.5722% there). ELDC is the fastest detector measured here, at
+the cost of narrower language coverage and a different label space (see below).
+On the full corpus ELDC is ~8× faster than Full76 v0.0.6; on the 54-language
+subset its CLI (0.103 s) is ~3× faster than Fast54 v0.0.6 (0.306 s).
 
 Methodology: lang_visor numbers come from `examples/eval.rs` (TSV parsing,
 `detect()` with softmax confidence, per-row timing); lingua-rs from a separate
@@ -219,9 +228,9 @@ The harnesses are not byte-for-byte identical.
 † Fast54 rows are measured on its **54-language subset** (159,781 rows), not the
 full 76-language test; Full76 numbers are on all 224,583 rows. Fast54's disk
 size includes the shared 28.23 MiB frequency table (model itself is 2.63 MiB);
-its load time is ~259 ms including the frequency-table remap. Peak WS during
-Fast54 load was 155.1 MB (remap allocates a new table while the old one is
-still alive).
+its load time is ~270–300 ms including the frequency-table remap. Peak WS during
+Fast54 load was ~162 MB (the compact frequency table is built while the legacy
+remap arrays are still alive).
 
 ### Accuracy on the same test set
 
@@ -230,20 +239,20 @@ accuracy reports):
 
 | Detector | Rows | Labels | Overall | Single | Pairs | Sentences |
 |---|---:|---:|---:|---:|---:|---:|
-| lang_visor 0.0.5 Full76 | 224,583 | 76/76 | **90.0567%** | 81.1129% | 91.8187% | 97.0891% |
+| lang_visor 0.0.6 Full76 | 224,583 | 76/76 | **90.0273%** | 81.1143% | 91.7961% | 97.0226% |
 | lingua-rs 1.8.0 (high-accuracy) | 221,852 | 75/76 (`lb` unsupported) | 86.2836% | 73.7930% | 88.8919% | 95.9950% |
-| lang_visor 0.0.5 Full76 on lingua's 75 | 221,852 | 75 | 90.0718% | — | — | — |
+| lang_visor 0.0.6 Full76 on lingua's 75 | 221,852 | 75 | 90.0420% | — | — | — |
 | LangIdentify lite (73-lang overlap) | 215,583 | 73/76 (`bs,kk,mr` unsupported) | 87.4206% | 75.4616% | 89.4429% | 97.1511% |
 | LangIdentify full (73-lang overlap) | 215,583 | 73/76 (`bs,kk,mr` unsupported) | 90.1384% | 80.7893% | 92.1422% | 97.3202% |
-| lang_visor 0.0.5 Full76 on LangIdentify's 73 | 215,583 | 73 | **90.4547%** | — | — | — |
+| lang_visor 0.0.6 Full76 on LangIdentify's 73 | 215,583 | 73 | 90.4287% | — | — | — |
 | ELDC (a0301db) | 159,781 | 54/76 overlap | 91.5722% | 82.2058% | 93.4829% | 98.9931% |
-| lang_visor 0.0.5 Full76 on ELDC's 54 | 159,781 | 54 | 91.0071% | — | — | — |
-| **lang_visor 0.0.5 Fast54 on ELDC's 54** | 159,781 | 54 | **93.1876%** | 85.2755% | 94.9714% | 99.2848% |
-| lang_visor 0.0.5 Fast54 on LangIdentify's 53 | 156,781 | 53 | **93.1356%** | — | — | — |
+| lang_visor 0.0.6 Full76 on ELDC's 54 | 159,781 | 54 | 90.9676% | — | — | — |
+| **lang_visor 0.0.6 Fast54 on ELDC's 54** | 159,781 | 54 | **93.1469%** | 85.2774% | 94.9117% | 99.2208% |
+| lang_visor 0.0.6 Fast54 on LangIdentify's 53 | 156,781 | 53 | 93.1063% | — | — | — |
 | CLD3 (70-lang overlap) | 206,583 | 70/76 (`az,be,lg,nn,tn,ts` unsupported) | 68.7869% | 47.1199% | 65.7760% | 93.1103% |
-| lang_visor 0.0.5 Full76 on CLD3's 70 | 206,583 | 70 | **89.9929%** | — | — | — |
+| lang_visor 0.0.6 Full76 on CLD3's 70 | 206,583 | 70 | 89.9609% | — | — | — |
 | CLD3 (52-lang overlap with Fast54) | 153,781 | 52 | 71.1297% | 51.1326% | 68.7927% | 93.4466% |
-| lang_visor 0.0.5 Fast54 on CLD3's 52 | 153,781 | 52 | **93.1123%** | — | — | — |
+| lang_visor 0.0.6 Fast54 on CLD3's 52 | 153,781 | 52 | 93.0707% | — | — | — |
 
 ELDC supports 60 languages, of which 54 overlap with our 76; in particular
 `id`, `bs`, and `nn` are absent, and Norwegian is a single `no` class. Counting
@@ -262,7 +271,7 @@ lacks our `bs`, `kk`, and `mr` (73-language overlap, 215,583 rows); `nb` was
 mapped to its `no`, and both `zh-hans` and `zh-hant` were accepted for our
 `zh`. On all 224,583 rows with unsupported languages counted as wrong, its
 lite and full models score 83.9173% and 86.5261%. The full model reaches
-90.1384% on the 73-language overlap, close to our Full76 (90.4547%), but uses
+90.1384% on the 73-language overlap, close to our Full76 (90.4287%), but uses
 ~1.9 GB RAM, loads in ~7.2 s, and ships as a 97 MB executable (lite: 25 MB
 executable, 206 MB WS, 1.45–1.49 s load, 87.4206% overlap accuracy). All
 numbers are single-threaded on the same machine/corpus.
@@ -274,8 +283,8 @@ CLD3 (commit `b48dc46`) is a tiny neural n-gram classifier: ~0.6 MB executable,
 languages counted wrong it scores 65.4831%. On the 70-language overlap:
 68.7869% overall (single 47.1199 / pairs 65.7760 / sentences 93.1103),
 30.96 µs mean, p50/p95/p99 18.4/81.5/114.7 µs, total 6.396 s; our Full76
-scores 89.9929% on the same 70 languages (8.2 µs mean, p50/p95/p99
-2.2/34.4/56.1 µs, total 1.700 s).
+scores 89.9609% on the same 70 languages (5.2 µs mean, p50/p95/p99
+1.3/21.3/32.8 µs, total 1.060 s).
 
 ## Data and licenses
 

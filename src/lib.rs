@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 #![allow(dead_code)]
-//! lang_visor 0.0.1 — fast compact 76-language identifier.
+//! lang_visor 0.0.6 — fast compact 76-language identifier.
 //! Runtime crate: loads compressed LVM2 model + LVP2 frequency table artifacts.
 
 mod features;
@@ -577,6 +577,7 @@ struct FastAnalysis {
     toks: Vec<FastTok>,
     script_counts: [u32; SCRIPT_COUNT],
     script_total: u32,
+    has_ws: bool,
 }
 
 thread_local! {
@@ -617,6 +618,42 @@ fn fast_ascii_token_byte(b: u8) -> bool { b == b'_' || b.wrapping_sub(b'0') < 10
 #[inline(always)]
 fn fast_hash_byte(h: &mut u64, b: u8) { *h ^= b as u64; *h = h.wrapping_mul(0x100000001b3); }
 
+const BMP_ALPHA: u32 = 1;
+const BMP_NUMERIC: u32 = 2;
+const BMP_LOWERCASE: u32 = 4;
+const BMP_EXPAND: u32 = 8;
+
+// Packed per-BMP-char properties: low 4 bits flags, upper bits simple lowercase char.
+static BMP_TABLE: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+
+#[inline]
+fn bmp_table() -> &'static [u32] {
+    BMP_TABLE.get_or_init(|| {
+        let mut v = vec![0u32; 65536];
+        for n in 0..=0xFFFFu32 {
+            let Some(c) = char::from_u32(n) else { continue; };
+            let alpha = c.is_alphabetic();
+            let numeric = if alpha { false } else { c.is_numeric() };
+            let lowercase = c.is_lowercase();
+            let mut flags = 0u32;
+            if alpha { flags |= BMP_ALPHA; }
+            if numeric { flags |= BMP_NUMERIC; }
+            if lowercase { flags |= BMP_LOWERCASE; }
+            let mut low = n;
+            if alpha && !lowercase {
+                let mut it = c.to_lowercase();
+                if let Some(first) = it.next() {
+                    low = first as u32;
+                    if it.next().is_some() { flags |= BMP_EXPAND; }
+                }
+            }
+            let sc = script_of(c) as u32;
+            v[n as usize] = (low << 4) | (sc << 25) | flags;
+        }
+        v
+    })
+}
+
 fn analyze_fast(text: &str) -> FastAnalysis {
     let (mut lower, mut toks) = FAST_POOL
         .try_with(|pool| pool.borrow_mut().pop())
@@ -625,82 +662,132 @@ fn analyze_fast(text: &str) -> FastAnalysis {
         .unwrap_or_else(|| (String::new(), Vec::new()));
     lower.clear();
     toks.clear();
-    lower.reserve(text.len());
     toks.reserve(text.len() / 4 + 4);
     let mut script_counts = [0u32; SCRIPT_COUNT];
     let mut script_total = 0u32;
+    let mut has_ws = false;
     let mut start: Option<u32> = None;
     let mut cur_hash = 0u64;
+    let mut all_letters = true;
     if text.is_ascii() {
-        lower.push_str(text);
-        lower.make_ascii_lowercase();
-        for (idx, &b) in lower.as_bytes().iter().enumerate() {
-            if fast_ascii_letter(b) {
+        let lv = unsafe { lower.as_mut_vec() };
+        lv.reserve(text.len());
+        for (idx, &orig) in text.as_bytes().iter().enumerate() {
+            if orig == b' ' || orig == b'\t' || orig == b'\n' { has_ws = true; }
+            let b = if orig.is_ascii_uppercase() { orig + 32 } else { orig };
+            lv.push(b);
+            let alpha = fast_ascii_letter(b);
+            if alpha {
                 script_counts[0] += 1;
                 script_total += 1;
             }
-            if fast_ascii_token_byte(b) {
+            if b == b'_' || b.wrapping_sub(b'0') < 10 || alpha {
                 if start.is_none() {
                     start = Some(idx as u32);
                     cur_hash = 0xcbf29ce484222325;
+                    all_letters = true;
                 }
+                if !alpha { all_letters = false; }
                 fast_hash_byte(&mut cur_hash, b);
             } else if let Some(st) = start.take() {
-                let tok = &lower[st as usize..idx];
-                let weight = if lexicon::is_tech_token_hashed(tok, cur_hash) { 0.15 } else { 1.0 };
+                let weight = if lexicon::is_tech_token_keyed(cur_hash, all_letters) { 0.15 } else { 1.0 };
                 toks.push(FastTok { start: st, end: idx as u32, hash: cur_hash, weight });
             }
         }
         if let Some(st) = start.take() {
-            let tok = &lower[st as usize..];
-            let weight = if lexicon::is_tech_token_hashed(tok, cur_hash) { 0.15 } else { 1.0 };
-            toks.push(FastTok { start: st, end: lower.len() as u32, hash: cur_hash, weight });
+            let weight = if lexicon::is_tech_token_keyed(cur_hash, all_letters) { 0.15 } else { 1.0 };
+            toks.push(FastTok { start: st, end: lv.len() as u32, hash: cur_hash, weight });
         }
     } else {
-        for c in text.chars().chain(std::iter::once(' ')) {
-            if c.is_alphabetic() {
-                script_counts[script_of(c)] += 1;
-                script_total += 1;
-            }
-            let is_token = if c.is_ascii() {
-                c == '_' || c.is_ascii_alphanumeric()
-            } else {
-                c == '_' || c.is_alphanumeric()
-            };
-            if is_token {
-                if start.is_none() {
-                    start = Some(lower.len() as u32);
-                    cur_hash = 0xcbf29ce484222325;
+        let lv = unsafe { lower.as_mut_vec() };
+        lv.reserve(text.len() + 8);
+        let bmp = bmp_table();
+        for (idx, c) in text.char_indices() {
+            if c == ' ' || c == '\t' || c == '\n' { has_ws = true; }
+            if c.is_ascii() {
+                let orig = c as u8;
+                let b = if orig.is_ascii_uppercase() { orig + 32 } else { orig };
+                lv.push(b);
+                let alpha = fast_ascii_letter(b);
+                if alpha {
+                    script_counts[0] += 1;
+                    script_total += 1;
                 }
-                if c == '_' {
-                    lower.push('_');
-                    fast_hash_byte(&mut cur_hash, b'_');
-                } else if c.is_ascii() {
-                    let lc = c.to_ascii_lowercase();
-                    lower.push(lc);
-                    fast_hash_byte(&mut cur_hash, lc as u8);
-                } else if c.is_lowercase() || c.is_numeric() {
-                    lower.push(c);
-                    let mut buf = [0u8; 4];
-                    for &b in c.encode_utf8(&mut buf).as_bytes() { fast_hash_byte(&mut cur_hash, b); }
-                } else {
-                    for lc in c.to_lowercase() {
-                        lower.push(lc);
-                        let mut buf = [0u8; 4];
-                        for &b in lc.encode_utf8(&mut buf).as_bytes() { fast_hash_byte(&mut cur_hash, b); }
+                if b == b'_' || b.wrapping_sub(b'0') < 10 || alpha {
+                    if start.is_none() {
+                        start = Some(lv.len() as u32 - 1);
+                        cur_hash = 0xcbf29ce484222325;
+                        all_letters = true;
                     }
+                    if !alpha { all_letters = false; }
+                    fast_hash_byte(&mut cur_hash, b);
+                } else if let Some(st) = start.take() {
+                    let weight = if lexicon::is_tech_token_keyed(cur_hash, all_letters) { 0.15 } else { 1.0 };
+                    toks.push(FastTok { start: st, end: lv.len() as u32 - 1, hash: cur_hash, weight });
                 }
-            } else if let Some(st) = start.take() {
-                let tok = &lower[st as usize..];
-                let weight = if lexicon::is_tech_token_hashed(tok, cur_hash) { 0.15 } else { 1.0 };
-                toks.push(FastTok { start: st, end: lower.len() as u32, hash: cur_hash, weight });
+            } else {
+                let cu = c as u32;
+                let (alpha, numeric, lowercase, expand, low, scr) = if cu <= 0xFFFF {
+                    let e = bmp[cu as usize];
+                    let f = e & 0xF;
+                    ((f & BMP_ALPHA) != 0, (f & BMP_NUMERIC) != 0, (f & BMP_LOWERCASE) != 0, (f & BMP_EXPAND) != 0, (e >> 4) & 0x1FFFFF, ((e >> 25) & 0x1F) as usize)
+                } else {
+                    let alpha = c.is_alphabetic();
+                    let numeric = if alpha { false } else { c.is_numeric() };
+                    let lowercase = c.is_lowercase();
+                    let mut expand = false;
+                    let mut low = cu;
+                    if alpha && !lowercase {
+                        let mut it = c.to_lowercase();
+                        if let Some(first) = it.next() {
+                            low = first as u32;
+                            if it.next().is_some() { expand = true; }
+                        }
+                    }
+                    (alpha, numeric, lowercase, expand, low, script_of(c))
+                };
+                if alpha {
+                    script_counts[scr] += 1;
+                    script_total += 1;
+                }
+                if alpha || numeric {
+                    if start.is_none() {
+                        start = Some(lv.len() as u32);
+                        cur_hash = 0xcbf29ce484222325;
+                        all_letters = true;
+                    }
+                    if !alpha { all_letters = false; }
+                    if numeric || lowercase {
+                        let s = &text[idx..idx + c.len_utf8()];
+                        lv.extend_from_slice(s.as_bytes());
+                        for &b in s.as_bytes() { fast_hash_byte(&mut cur_hash, b); }
+                    } else if !expand {
+                        let lc = char::from_u32(low).unwrap_or(c);
+                        let mut buf = [0u8; 4];
+                        let s = lc.encode_utf8(&mut buf);
+                        lv.extend_from_slice(s.as_bytes());
+                        for &b in s.as_bytes() { fast_hash_byte(&mut cur_hash, b); }
+                    } else {
+                        for lc in c.to_lowercase() {
+                            let mut buf = [0u8; 4];
+                            let s = lc.encode_utf8(&mut buf);
+                            lv.extend_from_slice(s.as_bytes());
+                            for &b in s.as_bytes() { fast_hash_byte(&mut cur_hash, b); }
+                        }
+                    }
+                } else if let Some(st) = start.take() {
+                    let weight = if lexicon::is_tech_token_keyed(cur_hash, all_letters) { 0.15 } else { 1.0 };
+                    toks.push(FastTok { start: st, end: lv.len() as u32, hash: cur_hash, weight });
+                }
             }
         }
+        if let Some(st) = start.take() {
+            let weight = if lexicon::is_tech_token_keyed(cur_hash, all_letters) { 0.15 } else { 1.0 };
+            toks.push(FastTok { start: st, end: lv.len() as u32, hash: cur_hash, weight });
+        }
     }
-    FastAnalysis { lower, toks, script_counts, script_total }
+    FastAnalysis { lower, toks, script_counts, script_total, has_ws }
 }
-
-
 struct AlgoModel {
     langs: usize,
     missing: Vec<f32>,
@@ -802,7 +889,11 @@ impl SparseLlrModel {
                 let cache_idx = (th as usize) & TOK_CACHE_MASK;
                 if scratch.ck_keys[cache_idx] == th {
                     let base = cache_idx * langs;
-                    for l in 0..langs { scores[l] += weight * scratch.ck_vecs[base + l]; }
+                    if weight == 1.0 {
+                        for l in 0..langs { scores[l] += scratch.ck_vecs[base + l]; }
+                    } else {
+                        for l in 0..langs { scores[l] += weight * scratch.ck_vecs[base + l]; }
+                    }
                     bias_scale += weight * self.norm_scale;
                     wsum += weight;
                     continue;
@@ -812,7 +903,7 @@ impl SparseLlrModel {
                 let f = scratch.hashes.len() as f32;
                 let norm = self.norm_scale / f;
                 let base = cache_idx * langs;
-                for l in 0..langs { scratch.ck_vecs[base + l] = 0.0; }
+                let mut tmp = [0.0f32; MAX_LANGS];
                 scratch.cells.clear();
                 scratch.starts.clear();
                 scratch.ends.clear();
@@ -829,25 +920,26 @@ impl SparseLlrModel {
                     }
                     let cell = scratch.cells[idx] as usize;
                     let start = u24_at(&self.offsets, cell);
-                    let end = u24_at(&self.offsets, cell + 1);
-                    scratch.starts.push(start as u32);
-                    scratch.ends.push(end as u32);
                     if start < ent_len {
                         prefetch_read(unsafe { ent_ptr.add(start) });
                     }
                 }
                 for idx in 0..nfeat {
-                    let start = scratch.starts[idx] as usize;
-                    let end = scratch.ends[idx] as usize;
+                    let cell = scratch.cells[idx] as usize;
+                    let start = u24_at(&self.offsets, cell);
+                    let end = u24_at(&self.offsets, cell + 1);
                     for &entry in &self.entries[start..end] {
                         let e = entry as u32;
                         let lang = (e & LANG_MASK) as usize;
-                        let adj = (e >> SHIFT) as f32;
-                        scratch.ck_vecs[base + lang] += adj * norm;
+                        tmp[lang] += (e >> SHIFT) as f32;
                     }
                 }
                 scratch.ck_keys[cache_idx] = th;
-                for l in 0..langs { scores[l] += weight * scratch.ck_vecs[base + l]; }
+                for l in 0..langs {
+                    let v = tmp[l] as f32 * norm;
+                    scratch.ck_vecs[base + l] = v;
+                    scores[l] += weight * v;
+                }
                 bias_scale += weight * self.norm_scale;
                 wsum += weight;
             }
@@ -1016,23 +1108,125 @@ fn read_uvarint(raw: &[u8], off: &mut usize) -> Result<u64, String> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum FreqEntries<'a> {
+    One(u8, i8),
+    Many(&'a [(u8, i8)]),
+}
+
+struct CompactFreq {
+    rows: Vec<u8>, // 12 bytes per word: LE u64 hash + LE u32 packed value
+    dir: Vec<u32>,
+    bucket_shift: u32,
+    multi_off: Vec<u32>,
+    multi_entries: Vec<(u8, i8)>,
+    n_words: usize,
+    n_entries: usize,
+}
+
+#[inline(always)]
+fn row_hash(rows: &[u8], i: usize) -> u64 {
+    unsafe { u64::from_le(std::ptr::read_unaligned(rows.as_ptr().add(i * 12) as *const u64)) }
+}
+#[inline(always)]
+fn row_val(rows: &[u8], i: usize) -> u32 {
+    unsafe { u32::from_le(std::ptr::read_unaligned(rows.as_ptr().add(i * 12 + 8) as *const u32)) }
+}
+
+impl CompactFreq {
+    fn from_parts(hashes: Vec<u64>, offsets: Vec<u32>, entries: Vec<(u8, i8)>) -> Self {
+        let mut rows: Vec<u8> = Vec::with_capacity(hashes.len() * 12);
+        let mut multi_off: Vec<u32> = Vec::new();
+        let mut multi_entries: Vec<(u8, i8)> = Vec::new();
+        let mut n_words = 0usize;
+        let mut n_entries = 0usize;
+        for i in 0..hashes.len() {
+            let a = offsets[i] as usize;
+            let b = offsets[i + 1] as usize;
+            let cnt = b - a;
+            if cnt == 0 { continue; }
+            let h = hashes[i];
+            if cnt == 1 {
+                let (lang, q) = entries[a];
+                let val = lang as u32 | ((q as u8 as u32) << 8);
+                rows.extend_from_slice(&h.to_le_bytes());
+                rows.extend_from_slice(&val.to_le_bytes());
+            } else {
+                let mi = multi_off.len();
+                multi_off.push(multi_entries.len() as u32);
+                multi_entries.extend_from_slice(&entries[a..b]);
+                let val = 0x8000_0000u32 | mi as u32;
+                rows.extend_from_slice(&h.to_le_bytes());
+                rows.extend_from_slice(&val.to_le_bytes());
+            }
+            n_words += 1;
+            n_entries += cnt;
+        }
+        multi_off.push(multi_entries.len() as u32);
+        let bits: u32 = std::env::var("LV_FREQ_BUCKET_BITS").ok().and_then(|s| s.parse().ok()).unwrap_or(18).clamp(8, 24);
+        let bcount = 1usize << bits;
+        let shift = 64 - bits;
+        let mut dir = vec![0u32; bcount + 1];
+        let mut pos = 0usize;
+        for b in 0..bcount {
+            let pref = b as u64;
+            while pos < n_words && (row_hash(&rows, pos) >> shift) < pref {
+                pos += 1;
+            }
+            dir[b] = pos as u32;
+        }
+        dir[bcount] = n_words as u32;
+        Self { rows, dir, bucket_shift: shift, multi_off, multi_entries, n_words, n_entries }
+    }
+
+    #[inline]
+    fn get(&self, h: u64) -> Option<FreqEntries<'_>> {
+        if self.n_words == 0 { return None; }
+        let (lo, hi) = if self.dir.is_empty() {
+            (0usize, self.n_words)
+        } else {
+            let b = (h >> self.bucket_shift) as usize;
+            (self.dir[b] as usize, self.dir[b + 1] as usize)
+        };
+        let mut l = lo;
+        let mut r = hi;
+        while l < r {
+            let mid = (l + r) >> 1;
+            let mh = row_hash(&self.rows, mid);
+            if mh < h { l = mid + 1; } else { r = mid; }
+        }
+        if l >= hi || row_hash(&self.rows, l) != h { return None; }
+        let val = row_val(&self.rows, l);
+        if val & 0x8000_0000 == 0 {
+            Some(FreqEntries::One((val & 0xff) as u8, ((val >> 8) & 0xff) as u8 as i8))
+        } else {
+            let mi = (val & 0x7fff_ffff) as usize;
+            let a = self.multi_off[mi] as usize;
+            let b = self.multi_off[mi + 1] as usize;
+            Some(FreqEntries::Many(&self.multi_entries[a..b]))
+        }
+    }
+}
+
 struct WordFreqTable {
     hashes: Vec<u64>,
     offsets: Vec<u32>,
     entries: Vec<(u8, i8)>,
     dir: Vec<u32>,
     bucket_shift: u32,
+    compact: Option<CompactFreq>,
+    counts: (usize, usize),
 }
 
 impl WordFreqTable {
     fn empty() -> Self {
-        Self { hashes: Vec::new(), offsets: vec![0], entries: Vec::new(), dir: Vec::new(), bucket_shift: 0 }
+        Self { hashes: Vec::new(), offsets: vec![0], entries: Vec::new(), dir: Vec::new(), bucket_shift: 0, compact: None, counts: (0, 0) }
     }
 
     fn from_parts(hashes: Vec<u64>, offsets: Vec<u32>, entries: Vec<(u8, i8)>) -> Self {
+        let counts = (hashes.len(), entries.len());
         if !hashes.windows(2).all(|w| w[0] <= w[1]) {
-            // legacy files should already be sorted; keep safe fallback without bucket dir
-            return Self { hashes, offsets, entries, dir: Vec::new(), bucket_shift: 0 };
+            return Self { hashes, offsets, entries, dir: Vec::new(), bucket_shift: 0, compact: None, counts };
         }
         let bits: u32 = std::env::var("LV_FREQ_BUCKET_BITS").ok().and_then(|s| s.parse().ok()).unwrap_or(20).clamp(8, 24);
         let bcount = 1usize << bits;
@@ -1042,19 +1236,18 @@ impl WordFreqTable {
         let mut pos = 0usize;
         for b in 0..bcount {
             let pref = b as u64;
-            while pos < n && (hashes[pos] >> shift) < pref {
-                pos += 1;
-            }
+            while pos < n && (hashes[pos] >> shift) < pref { pos += 1; }
             dir[b] = pos as u32;
         }
         dir[bcount] = n as u32;
-        Self { hashes, offsets, entries, dir, bucket_shift: shift }
+        Self { hashes, offsets, entries, dir, bucket_shift: shift, compact: None, counts }
     }
 
-    fn get(&self, h: u64) -> Option<&[(u8, i8)]> {
-        if self.hashes.is_empty() {
-            return None;
+    fn get(&self, h: u64) -> Option<FreqEntries<'_>> {
+        if let Some(c) = &self.compact {
+            return c.get(h);
         }
+        if self.hashes.is_empty() { return None; }
         let (lo, hi) = if self.dir.is_empty() {
             (0usize, self.hashes.len())
         } else {
@@ -1066,10 +1259,19 @@ impl WordFreqTable {
                 let i = lo + rel;
                 let a = self.offsets[i] as usize;
                 let b = self.offsets[i + 1] as usize;
-                Some(&self.entries[a..b])
+                Some(FreqEntries::Many(&self.entries[a..b]))
             }
             Err(_) => None,
         }
+    }
+
+    fn into_compact(mut self) -> Self {
+        let hashes = std::mem::take(&mut self.hashes);
+        let offsets = std::mem::take(&mut self.offsets);
+        let entries = std::mem::take(&mut self.entries);
+        let compact = CompactFreq::from_parts(hashes, offsets, entries);
+        let counts = (compact.n_words, compact.n_entries);
+        Self { hashes: Vec::new(), offsets: Vec::new(), entries: Vec::new(), dir: Vec::new(), bucket_shift: 0, compact: Some(compact), counts }
     }
 
     fn remap(&self, map: &[u8]) -> Self {
@@ -1091,7 +1293,9 @@ impl WordFreqTable {
                 offsets.push(entries.len() as u32);
             }
         }
-        Self::from_parts(hashes, offsets, entries)
+        let compact = CompactFreq::from_parts(hashes, offsets, entries);
+        let counts = (compact.n_words, compact.n_entries);
+        Self { hashes: Vec::new(), offsets: Vec::new(), entries: Vec::new(), dir: Vec::new(), bucket_shift: 0, compact: Some(compact), counts }
     }
 }
 
@@ -1130,12 +1334,8 @@ fn freq_lookup_cached(table: &WordFreqTable, key: u64) -> FreqLook {
         let slot = &mut cache[idx];
         if slot.key == key {
             let len = slot.len as usize;
-            if len == 255 {
-                return FreqLook::Lookup;
-            }
-            if len == 0 {
-                return FreqLook::None;
-            }
+            if len == 255 { return FreqLook::Lookup; }
+            if len == 0 { return FreqLook::None; }
             let mut entries = [(0u8, 0i8); 8];
             entries[..len].copy_from_slice(&slot.entries[..len]);
             return FreqLook::Inline { len, entries };
@@ -1146,7 +1346,15 @@ fn freq_lookup_cached(table: &WordFreqTable, key: u64) -> FreqLook {
                 slot.len = 0;
                 FreqLook::None
             }
-            Some(es) if es.len() <= 8 => {
+            Some(FreqEntries::One(l, q)) => {
+                slot.key = key;
+                slot.len = 1;
+                slot.entries[0] = (l, q);
+                let mut entries = [(0u8, 0i8); 8];
+                entries[0] = (l, q);
+                FreqLook::Inline { len: 1, entries }
+            }
+            Some(FreqEntries::Many(es)) if es.len() <= 8 => {
                 slot.key = key;
                 slot.len = es.len() as u8;
                 slot.entries[..es.len()].copy_from_slice(es);
@@ -1177,16 +1385,16 @@ fn classify_fast_full(
 ) -> [f32; MAX_LANGS] {
     let fa = analyze_fast(t);
     let mut sc = sm.classify_fast(&fa, script, aux_scale, aux_script);
-    let has_ws = t.as_bytes().iter().any(|&b| b == b' ' || b == b'\t' || b == b'\n');
+    let has_ws = fa.has_ws;
     if !has_ws {
         let owned;
-        let key: &str = if fa.len() == 1 && fa.lower.len() == t.len() {
-            fa.lower.as_str()
+        let key: &str = if fa.len() == 1 {
+            fa.token(0)
         } else {
             owned = t.trim().to_lowercase();
             owned.as_str()
         };
-        let kh = if fa.len() == 1 && fa.lower.len() == t.len() { fa.hash(0) } else { freq_word_hash(key) };
+        let kh = if fa.len() == 1 { fa.hash(0) } else { freq_word_hash(key) };
         let mut apply = |es: &[(u8, i8)]| {
             let mut q = [-4.0f32; MAX_LANGS];
             for &(li, q8) in es {
@@ -1197,9 +1405,16 @@ fn classify_fast_full(
         match freq_lookup_cached(freq_table, kh) {
             FreqLook::None => {}
             FreqLook::Inline { len, entries } => apply(&entries[..len]),
-            FreqLook::Lookup => { if let Some(es) = freq_table.get(kh) { apply(es); } }
+            FreqLook::Lookup => match freq_table.get(kh) {
+                Some(FreqEntries::One(l, q)) => apply(&[(l, q)]),
+                Some(FreqEntries::Many(es)) => apply(es),
+                None => {}
+            },
         }
     } else {
+        // Sentence-level frequency reranking is disabled by default (freq_beta_sent == 0.0):
+        // skip the frequency table lookups for multi-word sentences entirely.
+        if fa.len() > 2 && freq_beta_sent == 0.0 { return sc; }
         let mut sum_q = [0.0f32; MAX_LANGS];
         let mut matched = 0usize;
         let mut apply = |es: &[(u8, i8)]| {
@@ -1215,7 +1430,11 @@ fn classify_fast_full(
             match freq_lookup_cached(freq_table, kh) {
                 FreqLook::None => {}
                 FreqLook::Inline { len, entries } => apply(&entries[..len]),
-                FreqLook::Lookup => { if let Some(es) = freq_table.get(kh) { apply(es); } }
+                FreqLook::Lookup => match freq_table.get(kh) {
+                    Some(FreqEntries::One(l, q)) => apply(&[(l, q)]),
+                    Some(FreqEntries::Many(es)) => apply(es),
+                    None => {}
+                }
             }
         }
         if matched > 0 && fa.len() > 0 {
@@ -1227,7 +1446,6 @@ fn classify_fast_full(
     }
     sc
 }
-
 
 fn parse_lvp2_stream<R: std::io::Read>(rd: &mut R, source: &str) -> Result<WordFreqTable, String> {
     let mut hdr = [0u8; 16];
@@ -1533,9 +1751,9 @@ pub const LANGUAGES_FAST: [&str; 54] = [
 /// Selects one of the bundled artifact sets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelVariant {
-    /// Full 76-language model (90.0567% zero-shot).
+    /// Full 76-language model (90.0273% zero-shot with default settings).
     Full76,
-    /// Smaller 54-language ELDC-overlap model (93.1876% on its subset).
+    /// Smaller 54-language ELDC-overlap model (93.1469% on its subset).
     Fast54,
 }
 
@@ -1570,7 +1788,7 @@ pub struct LanguageDetector {
 
 fn remap_freq_for_languages(freq: WordFreqTable, languages: &'static [&'static str]) -> Result<WordFreqTable, String> {
     if languages.len() == LANGUAGES.len() && languages.iter().zip(LANGUAGES.iter()).all(|(a, b)| a == b) {
-        return Ok(freq);
+        return Ok(freq.into_compact());
     }
     let mut map = vec![255u8; LANGUAGES.len()];
     for (si, l) in languages.iter().enumerate() {
@@ -1604,7 +1822,7 @@ impl LanguageDetector {
         }
         let freq = remap_freq_for_languages(freq, languages)?;
         let chunk = model.sparse.feat_mode & FEAT_CHUNK6 != 0;
-        let (single, pairs, sentences) = if chunk { (30.0, 10.0, 0.5) } else { (12.0, 6.0, 0.25) };
+        let (single, pairs, sentences) = if chunk { (30.0, 10.0, 0.0) } else { (12.0, 6.0, 0.25) };
         Ok(Self { model, freq, languages, freq_beta: single, freq_beta_pairs: pairs, freq_beta_sent: sentences })
     }
 
@@ -1666,6 +1884,9 @@ impl LanguageDetector {
         self.languages
     }
 
+    /// Override frequency-reranker weights. For fast chunk models the
+    /// sentence-level weight defaults to `0.0` (lookups skipped); pass a
+    /// non-zero value here to re-enable sentence frequency reranking.
     pub fn with_betas(mut self, single: f32, pairs: f32, sentences: f32) -> Self {
         self.freq_beta = single; self.freq_beta_pairs = pairs; self.freq_beta_sent = sentences; self
     }
@@ -1710,18 +1931,30 @@ impl LanguageDetector {
             };
             if let Some(es) = self.freq.get(freq_word_hash(key)) {
                 let mut q = [-4.0f32; MAX_LANGS];
-                for &(li, q8) in es {
-                    if (li as usize) < langs { q[li as usize] = (q8 as f32) / 127.0 * 4.0; }
+                match es {
+                    FreqEntries::One(li, q8) => {
+                        if (li as usize) < langs { q[li as usize] = (q8 as f32) / 127.0 * 4.0; }
+                    }
+                    FreqEntries::Many(list) => for &(li, q8) in list {
+                        if (li as usize) < langs { q[li as usize] = (q8 as f32) / 127.0 * 4.0; }
+                    }
                 }
                 for l in 0..langs { sc[l] += self.freq_beta * q[l]; }
             }
         } else {
             let mut sum_q = [0.0f32; MAX_LANGS];
             let mut matched = 0usize;
-            let mut add_entries = |es: &[(u8, i8)]| {
-                for &(li, q8) in es {
-                    if (li as usize) < langs {
-                        sum_q[li as usize] += (q8 as f32) / 127.0 * 4.0 + 4.0;
+            let mut add_entries = |es: FreqEntries| {
+                match es {
+                    FreqEntries::One(li, q8) => {
+                        if (li as usize) < langs {
+                            sum_q[li as usize] += (q8 as f32) / 127.0 * 4.0 + 4.0;
+                        }
+                    }
+                    FreqEntries::Many(list) => for &(li, q8) in list {
+                        if (li as usize) < langs {
+                            sum_q[li as usize] += (q8 as f32) / 127.0 * 4.0 + 4.0;
+                        }
                     }
                 }
                 matched += 1;

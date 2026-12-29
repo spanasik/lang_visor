@@ -175,6 +175,7 @@ fn lex_table() -> &'static LexTable {
 /// Sorted FNV64 hashes of configured domain/tech tokens.
 struct TechTable {
     hashes: Vec<u64>,
+    bits: [u64; 16],
 }
 
 static TECH_TOKENS: OnceLock<TechTable> = OnceLock::new();
@@ -196,8 +197,13 @@ pub fn load_tech_tokens_from_str(raw: &str) -> Result<usize, String> {
     hashes.sort_unstable();
     hashes.dedup();
     let count = hashes.len();
+    let mut bits = [0u64; 16];
+    for &h in &hashes {
+        let i = (h as usize) & 1023;
+        bits[i >> 6] |= 1u64 << (i & 63);
+    }
     TECH_TOKENS
-        .set(TechTable { hashes })
+        .set(TechTable { hashes, bits })
         .map_err(|_| "tech token vocabulary already initialized".to_string())?;
     Ok(count)
 }
@@ -250,6 +256,23 @@ pub fn is_tech_token_hashed(token: &str, key: u64) -> bool {
     TECH_TOKENS
         .get()
         .is_some_and(|table| table.hashes.binary_search(&(key | 1)).is_ok())
+}
+
+/// Same as `is_tech_token_hashed`, but `all_letters` is precomputed by the
+/// tokenizer (all chars are ASCII letters / Unicode alphabetic). Skips the
+/// repeated token scan and rejects non-tech hashes with a 1024-bit filter.
+#[inline(always)]
+pub fn is_tech_token_keyed(key: u64, all_letters: bool) -> bool {
+    if !all_letters {
+        return true;
+    }
+    let k = key | 1;
+    let Some(table) = TECH_TOKENS.get() else { return false; };
+    let bit = (k as usize) & 1023;
+    if (table.bits[bit >> 6] >> (bit & 63)) & 1 == 0 {
+        return false;
+    }
+    table.hashes.binary_search(&k).is_ok()
 }
 
 /// One token in the lowercase arena: byte range + 2-bit weight class,
