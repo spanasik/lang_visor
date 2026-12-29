@@ -19,3 +19,10 @@ fn detects_representative_languages() {
     }
     assert!(det.detect("").is_none());
 }
+
+#[cfg(feature = "bundled")]
+#[test]
+fn bundled_constructor_works() {
+    let det = LanguageDetector::new().expect("load bundled artifacts");
+    assert_eq!(det.detect_lang("Bonjour le monde"), Some("fr"));
+}

@@ -693,15 +693,11 @@ impl WordFreqTable {
     }
 }
 
-fn load_lvp2_zst(path: &Path) -> Result<WordFreqTable, String> {
-    use std::io::{BufReader, Read};
-    let f = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut rd = ruzstd::decoding::StreamingDecoder::new(BufReader::new(f))
-        .map_err(|e| format!("{}: zstd stream: {e:?}", path.display()))?;
+fn parse_lvp2_stream<R: std::io::Read>(rd: &mut R, source: &str) -> Result<WordFreqTable, String> {
     let mut hdr = [0u8; 16];
-    rd.read_exact(&mut hdr).map_err(|e| format!("{}: zstd header: {e}", path.display()))?;
+    rd.read_exact(&mut hdr).map_err(|e| format!("{source}: zstd header: {e}"))?;
     if &hdr[0..4] != b"LVP2" {
-        return Err(format!("{}: bad LVP2 magic", path.display()));
+        return Err(format!("{source}: bad LVP2 magic"));
     }
     let n = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
     let n_entries = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize;
@@ -711,7 +707,7 @@ fn load_lvp2_zst(path: &Path) -> Result<WordFreqTable, String> {
         let mut idx = 0usize;
         while idx < n {
             let take = (n - idx).min(buf.len());
-            rd.read_exact(&mut buf[..take]).map_err(|e| format!("{}: zstd planes: {e}", path.display()))?;
+            rd.read_exact(&mut buf[..take]).map_err(|e| format!("{source}: zstd planes: {e}"))?;
             for j in 0..take {
                 hashes[idx + j] |= (buf[j] as u64) << (8 * plane);
             }
@@ -730,7 +726,7 @@ fn load_lvp2_zst(path: &Path) -> Result<WordFreqTable, String> {
     let mut idx = 0usize;
     while idx < n {
         let take = (n - idx).min(buf.len());
-        rd.read_exact(&mut buf[..take]).map_err(|e| format!("{}: zstd k: {e}", path.display()))?;
+        rd.read_exact(&mut buf[..take]).map_err(|e| format!("{source}: zstd k: {e}"))?;
         for j in 0..take {
             total += buf[j] as usize;
             offsets.push(total as u32);
@@ -738,37 +734,38 @@ fn load_lvp2_zst(path: &Path) -> Result<WordFreqTable, String> {
         idx += take;
     }
     if total != n_entries {
-        return Err(format!("{}: LVP2 entries mismatch {total} != {n_entries}", path.display()));
+        return Err(format!("{source}: LVP2 entries mismatch {total} != {n_entries}"));
     }
     let mut entries: Vec<(u8, i8)> = vec![(0u8, 0i8); n_entries];
     let mut idx = 0usize;
     while idx < n_entries {
         let take = (n_entries - idx).min(buf.len());
-        rd.read_exact(&mut buf[..take]).map_err(|e| format!("{}: zstd langs: {e}", path.display()))?;
+        rd.read_exact(&mut buf[..take]).map_err(|e| format!("{source}: zstd langs: {e}"))?;
         for j in 0..take { entries[idx + j].0 = buf[j]; }
         idx += take;
     }
     let mut idx = 0usize;
     while idx < n_entries {
         let take = (n_entries - idx).min(buf.len());
-        rd.read_exact(&mut buf[..take]).map_err(|e| format!("{}: zstd q: {e}", path.display()))?;
+        rd.read_exact(&mut buf[..take]).map_err(|e| format!("{source}: zstd q: {e}"))?;
         for j in 0..take { entries[idx + j].1 = buf[j] as i8; }
         idx += take;
     }
     Ok(WordFreqTable::from_parts(hashes, offsets, entries))
 }
 
-fn load_word_freq_table(path: &Path) -> Result<WordFreqTable, String> {
-    use std::io::Read;
-    let mut f = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut magic = [0u8; 4];
-    f.read_exact(&mut magic).map_err(|e| format!("{}: {e}", path.display()))?;
-    if magic == [0x28, 0xb5, 0x2f, 0xfd] {
-        return load_lvp2_zst(path);
-    }
-    let raw = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+fn load_lvp2_zst(path: &Path) -> Result<WordFreqTable, String> {
+    use std::io::BufReader;
+    let f = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut rd = ruzstd::decoding::StreamingDecoder::new(BufReader::new(f))
+        .map_err(|e| format!("{}: zstd stream: {e:?}", path.display()))?;
+    let source = path.display().to_string();
+    parse_lvp2_stream(&mut rd, &source)
+}
+
+fn parse_word_freq_raw(raw: &[u8], source: &str) -> Result<WordFreqTable, String> {
     if raw.len() < 8 {
-        return Err(format!("{}: bad word-freq magic", path.display()));
+        return Err(format!("{source}: bad word-freq magic"));
     }
     let magic = &raw[0..4];
     if magic == b"LVF2" {
@@ -780,10 +777,10 @@ fn load_word_freq_table(path: &Path) -> Result<WordFreqTable, String> {
         let mut off = 8usize;
         let mut prev_h = 0u64;
         for _ in 0..n {
-            let delta = read_uvarint(&raw, &mut off)?;
+            let delta = read_uvarint(raw, &mut off)?;
             let h = prev_h.wrapping_add(delta);
             prev_h = h;
-            let k = read_uvarint(&raw, &mut off)? as usize;
+            let k = read_uvarint(raw, &mut off)? as usize;
             if off + 2 * k > raw.len() {
                 return Err("word-freq entries truncated".into());
             }
@@ -797,7 +794,7 @@ fn load_word_freq_table(path: &Path) -> Result<WordFreqTable, String> {
         return Ok(WordFreqTable::from_parts(hashes, offsets, entries));
     }
     if magic != b"LVFW" {
-        return Err(format!("{}: bad word-freq magic", path.display()));
+        return Err(format!("{source}: bad word-freq magic"));
     }
     let n = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
     let mut rows: Vec<(u64, Vec<(u8, i8)>)> = Vec::with_capacity(n);
@@ -827,6 +824,30 @@ fn load_word_freq_table(path: &Path) -> Result<WordFreqTable, String> {
         offsets.push(entries.len() as u32);
     }
     Ok(WordFreqTable::from_parts(hashes, offsets, entries))
+}
+
+fn load_word_freq_table(path: &Path) -> Result<WordFreqTable, String> {
+    use std::io::Read;
+    let mut f = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).map_err(|e| format!("{}: {e}", path.display()))?;
+    if magic == [0x28, 0xb5, 0x2f, 0xfd] {
+        return load_lvp2_zst(path);
+    }
+    let raw = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let source = path.display().to_string();
+    parse_word_freq_raw(&raw, &source)
+}
+
+fn load_word_freq_from_bytes(bytes: &[u8]) -> Result<WordFreqTable, String> {
+    use std::io::Cursor;
+    if bytes.len() >= 4 && bytes[0..4] == [0x28, 0xb5, 0x2f, 0xfd] {
+        let mut rd = ruzstd::decoding::StreamingDecoder::new(Cursor::new(bytes))
+            .map_err(|e| format!("freq bytes: zstd stream: {e:?}"))?;
+        parse_lvp2_stream(&mut rd, "freq bytes")
+    } else {
+        parse_word_freq_raw(bytes, "freq bytes")
+    }
 }
 
 struct LoadedModel {
@@ -941,6 +962,18 @@ fn load_model_bundle(path: &Path) -> Result<LoadedModel, String> {
         parse_model_bundle(&mut rd)
     }
 }
+
+fn load_model_bundle_from_bytes(bytes: &[u8]) -> Result<LoadedModel, String> {
+    use std::io::Cursor;
+    if bytes.len() >= 4 && bytes[0..4] == [0x28, 0xb5, 0x2f, 0xfd] {
+        let mut rd = ruzstd::decoding::StreamingDecoder::new(Cursor::new(bytes))
+            .map_err(|e| format!("model bytes: zstd: {e:?}"))?;
+        parse_model_bundle(&mut rd)
+    } else {
+        let mut rd = Cursor::new(bytes);
+        parse_model_bundle(&mut rd)
+    }
+}
 pub const LANGUAGES: [&str; 76] = [
     "af", "ar", "az", "be", "bg", "bn", "bs", "ca", "cs", "cy",
     "da", "de", "el", "en", "eo", "es", "et", "eu", "fa", "fi",
@@ -977,13 +1010,35 @@ impl LanguageDetector {
         Self::from_paths(&model, &freq)
     }
 
-    pub fn from_paths(model_path: &Path, freq_path: &Path) -> Result<Self, String> {
-        let model = load_model_bundle(model_path)?;
+    fn from_loaded(model: LoadedModel, freq: WordFreqTable) -> Result<Self, String> {
         if model.sparse.langs != LANGUAGES.len() {
             return Err(format!("model has {} languages, expected {}", model.sparse.langs, LANGUAGES.len()));
         }
-        let freq = load_word_freq_table(freq_path)?;
         Ok(Self { model, freq, freq_beta: 12.0, freq_beta_pairs: 6.0, freq_beta_sent: 0.25 })
+    }
+
+    /// Load the compressed model and frequency-table artifacts from in-memory bytes.
+    /// Both zstd-compressed and raw LVM2/LVP2/LVF2/LVFW buffers are accepted.
+    pub fn from_bytes(model_zst: &[u8], freq_zst: &[u8]) -> Result<Self, String> {
+        let model = load_model_bundle_from_bytes(model_zst)?;
+        let freq = load_word_freq_from_bytes(freq_zst)?;
+        Self::from_loaded(model, freq)
+    }
+
+    /// Load the artifacts embedded in this crate (`bundled` feature, enabled by default).
+    #[cfg(feature = "bundled")]
+    pub fn new() -> Result<Self, String> {
+        let _ = lexicon::load_tech_tokens_from_str(include_str!("../data/tech_tokens.txt"));
+        Self::from_bytes(
+            include_bytes!("../artifacts/model.lvm2.zst"),
+            include_bytes!("../artifacts/freq_table.lvp2.zst"),
+        )
+    }
+
+    pub fn from_paths(model_path: &Path, freq_path: &Path) -> Result<Self, String> {
+        let model = load_model_bundle(model_path)?;
+        let freq = load_word_freq_table(freq_path)?;
+        Self::from_loaded(model, freq)
     }
 
     pub fn with_betas(mut self, single: f32, pairs: f32, sentences: f32) -> Self {

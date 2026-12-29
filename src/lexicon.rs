@@ -183,6 +183,10 @@ static TECH_TOKENS: OnceLock<TechTable> = OnceLock::new();
 /// load it from an external file (one token per line, `#` comments allowed).
 pub fn load_tech_tokens_from_file(path: &Path) -> Result<usize, String> {
     let raw = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    load_tech_tokens_from_str(&raw)
+}
+
+pub fn load_tech_tokens_from_str(raw: &str) -> Result<usize, String> {
     let mut hashes: Vec<u64> = raw
         .lines()
         .map(str::trim)

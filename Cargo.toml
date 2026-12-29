@@ -1,9 +1,13 @@
 [package]
 name = "lang_visor"
-version = "0.0.2"
+version = "0.0.3"
 edition = "2021"
 license-file = "LICENSE"
 description = "Fast compact 76-language identifier (zero-shot sparse LLR + compressed artifacts)"
+
+[features]
+default = ["bundled"]
+bundled = []
 
 [dependencies]
 ruzstd = "0.9.1"
