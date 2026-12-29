@@ -1,6 +1,6 @@
 [package]
 name = "lang_visor"
-version = "0.0.6"
+version = "0.0.7"
 edition = "2021"
 license-file = "LICENSE"
 description = "Fast compact 76-language identifier (zero-shot sparse LLR + compressed artifacts)"

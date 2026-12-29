@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 #![allow(dead_code)]
-//! lang_visor 0.0.6 — fast compact 76-language identifier.
+//! lang_visor 0.0.7 — fast compact 76-language identifier.
 //! Runtime crate: loads compressed LVM2 model + LVP2 frequency table artifacts.
 
 mod features;
@@ -23,6 +23,7 @@ const Q_SCALE: f32 = 1024.0;
 const INV_Q: f32 = 1.0 / Q_SCALE;
 pub(crate) const SCRIPT_COUNT: usize = 22;
 const SCRIPT_WEIGHT: f32 = 4.0;
+const DENSE_THRESHOLD: usize = 16;
 
 #[derive(Default)]
 struct FnvHasher(u64);
@@ -858,9 +859,50 @@ struct SparseLlrModel {
     norm_exp: f32,
     norm_scale: f32,
     feat_mode: u32,
+    dense_stride: usize,
 }
 
 impl SparseLlrModel {
+    fn build_dense_entries(&mut self, threshold: usize) {
+        let stride = ((self.langs + 15) / 16) * 16;
+        let n = self.w * self.h;
+        // u24 offsets cap entries at 2^24-1; skip dense re-encoding if it
+        // would overflow (e.g. the large Full76 model).
+        let mut expanded_len = 0usize;
+        for cell in 0..n {
+            let a = u24_at(&self.offsets, cell);
+            let b = u24_at(&self.offsets, cell + 1);
+            let cnt = b - a;
+            expanded_len += if cnt >= threshold { stride } else { cnt };
+            if expanded_len > 0xFF_FFFF {
+                self.dense_stride = 0;
+                return;
+            }
+        }
+        let mut new_entries: Vec<u16> = Vec::with_capacity(expanded_len);
+        let mut new_offsets: Vec<u8> = Vec::with_capacity((n + 1) * 3);
+        push_u24(&mut new_offsets, 0);
+        for cell in 0..n {
+            let a = u24_at(&self.offsets, cell);
+            let b = u24_at(&self.offsets, cell + 1);
+            let cnt = b - a;
+            if cnt >= threshold {
+                let mut block = vec![0u16; stride];
+                for &e in &self.entries[a..b] {
+                    let lang = (e & 0x7F) as usize;
+                    if lang < stride { block[lang] = e >> 7; }
+                }
+                new_entries.extend_from_slice(&block);
+            } else if cnt > 0 {
+                new_entries.extend_from_slice(&self.entries[a..b]);
+            }
+            push_u24(&mut new_offsets, new_entries.len() as u32);
+        }
+        self.entries = new_entries;
+        self.offsets = new_offsets;
+        self.dense_stride = stride;
+    }
+
     fn model_bytes(&self) -> usize {
         self.langs * 4 + self.offsets.len() + self.entries.len() * 2
     }
@@ -928,10 +970,18 @@ impl SparseLlrModel {
                     let cell = scratch.cells[idx] as usize;
                     let start = u24_at(&self.offsets, cell);
                     let end = u24_at(&self.offsets, cell + 1);
-                    for &entry in &self.entries[start..end] {
-                        let e = entry as u32;
-                        let lang = (e & LANG_MASK) as usize;
-                        tmp[lang] += (e >> SHIFT) as f32;
+                    if self.dense_stride != 0 && end - start == self.dense_stride {
+                        let stride = self.dense_stride;
+                        let block = &self.entries[start..start + stride];
+                        for l in 0..stride {
+                            tmp[l] += block[l] as f32;
+                        }
+                    } else {
+                        for &entry in &self.entries[start..end] {
+                            let e = entry as u32;
+                            let lang = (e & LANG_MASK) as usize;
+                            tmp[lang] += (e >> SHIFT) as f32;
+                        }
                     }
                 }
                 scratch.ck_keys[cache_idx] = th;
@@ -1693,7 +1743,7 @@ fn parse_model_bundle<R: std::io::Read>(rd: &mut R) -> Result<LoadedModel, Strin
         pos += k;
         map.insert(algo_hashes[i], list);
     }
-    let sparse = SparseLlrModel { w, h, langs, offsets, entries, lang_bias, word_mult, long_mult, norm_exp, norm_scale, feat_mode };
+    let sparse = SparseLlrModel { w, h, langs, offsets, entries, lang_bias, word_mult, long_mult, norm_exp, norm_scale, feat_mode, dense_stride: 0 };
     let algo = AlgoModel { langs, missing: algo_missing, map, entries: n_algo_entries, keys: n_algo_keys };
     let script = ScriptModel { langs, logp: script_logp };
     Ok(LoadedModel { sparse, algo, script, aux_scale, aux_stop, aux_script })
@@ -1816,12 +1866,15 @@ impl LanguageDetector {
         Self::from_paths_with_languages(&model, &freq, variant.languages())
     }
 
-    fn from_loaded(model: LoadedModel, freq: WordFreqTable, languages: &'static [&'static str]) -> Result<Self, String> {
+    fn from_loaded(mut model: LoadedModel, freq: WordFreqTable, languages: &'static [&'static str]) -> Result<Self, String> {
         if model.sparse.langs != languages.len() {
             return Err(format!("model has {} languages, expected {}", model.sparse.langs, languages.len()));
         }
-        let freq = remap_freq_for_languages(freq, languages)?;
         let chunk = model.sparse.feat_mode & FEAT_CHUNK6 != 0;
+        if chunk {
+            model.sparse.build_dense_entries(DENSE_THRESHOLD);
+        }
+        let freq = remap_freq_for_languages(freq, languages)?;
         let (single, pairs, sentences) = if chunk { (30.0, 10.0, 0.0) } else { (12.0, 6.0, 0.25) };
         Ok(Self { model, freq, languages, freq_beta: single, freq_beta_pairs: pairs, freq_beta_sent: sentences })
     }
@@ -2012,7 +2065,10 @@ impl LanguageDetector {
         for i in 1..langs {
             if sc[i] > best_v { best_v = sc[i]; best = i; }
         }
-        let exp_sum: f32 = sc[..langs].iter().map(|&v| (v - best_v).exp()).sum();
+        let exp_sum: f32 = sc[..langs].iter().map(|&v| {
+            let d = v - best_v;
+            if d > -30.0 { d.exp() } else { 0.0 }
+        }).sum();
         Some(Detection {
             language: self.languages[best],
             score: best_v,
@@ -2026,11 +2082,19 @@ impl LanguageDetector {
         let langs = self.languages.len();
         if sc[..langs].iter().all(|&v| v == 0.0) { return Vec::new(); }
         let max = sc[..langs].iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-        let exp_sum: f32 = sc[..langs].iter().map(|&v| (v - max).exp()).sum();
+        let mut weights = [0.0f32; MAX_LANGS];
+        let mut exp_sum = 0.0f32;
+        for i in 0..langs {
+            let d = sc[i] - max;
+            let w = if d > -30.0 { d.exp() } else { 0.0 };
+            weights[i] = w;
+            exp_sum += w;
+        }
+        let inv_sum = 1.0 / exp_sum.max(1e-30);
         let mut out: Vec<Detection> = (0..langs).map(|i| Detection {
             language: self.languages[i],
             score: sc[i],
-            confidence: (sc[i] - max).exp() / exp_sum.max(1e-30),
+            confidence: weights[i] * inv_sum,
         }).collect();
         out.sort_by(|a, b| b.score.total_cmp(&a.score));
         out
