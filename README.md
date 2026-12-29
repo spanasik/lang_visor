@@ -200,9 +200,12 @@ excluding artifact loading unless noted.
 
 \* ELDC is a C CLI that reads one text per line and writes one language code per
 line; its total/mean/throughput are end-to-end batch numbers, so per-row
-p50/p95/p99 are not reported. ELDC is the fastest detector measured here
-(~11× faster than lang_visor 0.0.5 end-to-end), at the cost of narrower language
-coverage and a different label space (see below).
+p50/p95/p99 are not reported. ELDC speed in the table is on the full 224,583-row
+corpus; on the same 54-language subset used for Fast54 (159,781 rows) its CLI
+measured a median of **0.103 s** (~0.65 µs/row, ~1.55M rows/s) across three
+runs (accuracy 91.5722% there). ELDC is the fastest detector measured here
+(~11× faster than lang_visor 0.0.5 on the full 224k corpus), at the cost of
+narrower language coverage and a different label space (see below).
 
 Methodology: lang_visor numbers come from `examples/eval.rs` (TSV parsing,
 `detect()` with softmax confidence, per-row timing); lingua-rs from a separate
