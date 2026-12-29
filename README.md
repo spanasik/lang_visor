@@ -186,17 +186,17 @@ All measurements below are on the same machine and the same
 `zeroshot_test.tsv` corpus (224,583 rows, 76 languages), single-threaded,
 excluding artifact loading unless noted.
 
-| Parameter | lingua-rs 1.8.0 | ELDC (a0301db) | LangIdentify lite | LangIdentify full | CLD3 (b48dc46) | lang_visor 0.0.5 Full76 |
-|---|---:|---:|---:|---:|---:|---:|
-| Disk (models/executable) | ~290–300 MB | 23 MB (exe) | 25 MB (exe) | 97 MB (exe) | **0.6 MB (exe)** | 43.68 MiB |
-| Working Set | 165.9 MB | 29.1 MB | 206.4 MB | 1880.2 MB | **8.6 MB** | 98.3 MB |
-| Private memory | 7.9 MB | 5.0 MB | 183.6 MB | 1842.1 MB | **4.4 MB** | 101.1 MB |
-| Total (224,583 rows) | 115.896 s | **0.139 s** | 1.07–1.12 s | 1.35–1.38 s | 7.150 s | 1.555 s |
-| Mean latency | 516.1 µs | **0.62 µs*** | 4.8–5.0 µs | 6.0–6.2 µs | 31.84 µs | 6.9 µs |
-| p50 | 251.0 µs | n/a* | 1.9–2.0 µs | 2.3 µs | 19.1 µs | **1.8 µs** |
-| p95 | 2177.5 µs | n/a* | 19.2–20.2 µs | 25.0–25.6 µs | 82.7 µs | 28.9 µs |
-| p99 | 3053.3 µs | n/a* | 28.3–29.6 µs | 37.2–38.3 µs | 107.3 µs | 48.9 µs |
-| Throughput | ~1.9k rows/s | **~1.62M rows/s*** | ~200–210k rows/s | ~163–166k rows/s | ~31k rows/s | ~144k rows/s |
+| Parameter | lingua-rs 1.8.0 | ELDC (a0301db) | LangIdentify lite | LangIdentify full | CLD3 (b48dc46) | lang_visor 0.0.5 Full76 | lang_visor 0.0.5 Fast54† |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Disk (model + shared freq) | ~290–300 MB | 23 MB (exe) | 25 MB (exe) | 97 MB (exe) | **0.6 MB (exe)** | 43.68 MiB | 30.86 MiB |
+| Working Set | 165.9 MB | 29.1 MB | 206.4 MB | 1880.2 MB | **8.6 MB** | 98.3 MB | 90.7 MB |
+| Private memory | 7.9 MB | 5.0 MB | 183.6 MB | 1842.1 MB | **4.4 MB** | 101.1 MB | 75.1 MB |
+| Total classify | 115.896 s | **0.139 s** | 1.07–1.12 s | 1.35–1.38 s | 7.150 s | 1.555 s | 0.662 s† |
+| Mean latency | 516.1 µs | **0.62 µs*** | 4.8–5.0 µs | 6.0–6.2 µs | 31.84 µs | 6.9 µs | **4.1 µs†** |
+| p50 | 251.0 µs | n/a* | 1.9–2.0 µs | 2.3 µs | 19.1 µs | 1.8 µs | **1.3 µs†** |
+| p95 | 2177.5 µs | n/a* | 19.2–20.2 µs | 25.0–25.6 µs | 82.7 µs | 28.9 µs | **15.9 µs†** |
+| p99 | 3053.3 µs | n/a* | 28.3–29.6 µs | 37.2–38.3 µs | 107.3 µs | 48.9 µs | **32.1 µs†** |
+| Throughput | ~1.9k rows/s | **~1.62M rows/s*** | ~200–210k rows/s | ~163–166k rows/s | ~31k rows/s | ~144k rows/s | **~241k rows/s†** |
 
 \* ELDC is a C CLI that reads one text per line and writes one language code per
 line; its total/mean/throughput are end-to-end batch numbers, so per-row
@@ -212,6 +212,13 @@ preloaded high-accuracy all-language benchmark; ELDC from its CLI
 model data (lite and full features); CLD3 (`b48dc46`, Apache-2.0) from a local
 MSVC/CMake build (`COMPILER_MSVC`/`PROTOBUF_USE_DLLS`, protobuf 5.29 + abseil).
 The harnesses are not byte-for-byte identical.
+
+† Fast54 rows are measured on its **54-language subset** (159,781 rows), not the
+full 76-language test; Full76 numbers are on all 224,583 rows. Fast54's disk
+size includes the shared 28.23 MiB frequency table (model itself is 2.63 MiB);
+its load time is ~259 ms including the frequency-table remap. Peak WS during
+Fast54 load was 155.1 MB (remap allocates a new table while the old one is
+still alive).
 
 ### Accuracy on the same test set
 
