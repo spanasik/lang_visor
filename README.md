@@ -62,8 +62,8 @@ Available methods:
 `ModelVariant::Full76` (default) supports all 76 languages. `ModelVariant::Fast54`
 is a smaller ELDC-overlap model covering 54 languages that are present in both
 our data and ELDC's label set (the six ELDC-only languages `am, kn, ku, lo, ml,
-or` are absent from our data; unsupported in Fast54: `bs, cy, eo, ga, id, kk, la,
-lb, lg, mi, mk, mn, nn, sn, so, st, sw, tn, ts, xh, zu`).
+or` are absent from our data; unsupported in Fast54: `af, bs, cy, eo, ga, id,
+kk, la, lb, lg, mi, mk, mn, nn, sn, so, st, sw, tn, ts, xh, zu`).
 
 ```rust
 use lang_visor::{LanguageDetector, ModelVariant};
@@ -221,7 +221,9 @@ On the full corpus ELDC is ~7× faster than Full76 v0.0.7; on the 54-language
 subset its CLI (0.103 s) is ~2.4× faster than Fast54 v0.0.7 (0.245 s).
 
 Methodology: lang_visor numbers come from `examples/eval.rs` (TSV parsing,
-`detect()` with softmax confidence, per-row timing); lingua-rs from a separate
+`detect()` with softmax confidence, per-row timing); when confidence is not
+needed, `detect_lang()` skips the softmax computation and is the faster
+choice. lingua-rs numbers come from a separate
 preloaded high-accuracy all-language benchmark; ELDC from its CLI
 (`eldc < input.txt > codes.txt`); LangIdentify (Rust crate 0.1.0, commit
 `f3d9925`, Apache-2.0) from a local standalone harness using its embedded
@@ -233,8 +235,10 @@ The harnesses are not byte-for-byte identical.
 full 76-language test; Full76 numbers are on all 224,583 rows. Fast54's disk
 size includes the shared 28.23 MiB frequency table (model itself is 2.63 MiB);
 its load time is ~280–300 ms including the frequency-table remap. Peak WS during
-Fast54 load was ~163 MB (the compact frequency table is built while the legacy
-remap arrays are still alive).
+Fast54 load was ~163 MB (vs ~155 MB for Full76): the compact frequency table is
+built while the legacy remap arrays are still alive. Building/remapping the
+compact table in place in a future version could bring the Fast54 load peak
+well below 100 MB.
 
 ### Accuracy on the same test set
 
