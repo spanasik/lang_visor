@@ -290,6 +290,8 @@ pub struct LexAnalysis {
     pub total_weight: f32,
     pub normal_weight: f32,
     pub lex_share: [f32; 3],
+    pub script_counts: [u32; crate::SCRIPT_COUNT],
+    pub script_total: u32,
 }
 
 impl Drop for LexAnalysis {
@@ -415,6 +417,8 @@ pub fn analyze(text: &str) -> LexAnalysis {
     let mut total_weight = 0.0f32;
     let mut normal_weight = 0.0f32;
     let mut raw = [0.0f32; 3];
+    let mut script_counts = [0u32; crate::SCRIPT_COUNT];
+    let mut script_total = 0u32;
     let table = lex_table();
     let mut start: Option<u32> = None;
     let mut cur_hash = 0u64;
@@ -424,6 +428,10 @@ pub fn analyze(text: &str) -> LexAnalysis {
         lower.push_str(text);
         lower.make_ascii_lowercase();
         for (idx, &b) in lower.as_bytes().iter().enumerate() {
+            if is_ascii_letter(b) {
+                script_counts[0] += 1;
+                script_total += 1;
+            }
             if is_ascii_token_byte(b) {
                 if start.is_none() {
                     start = Some(idx as u32);
@@ -464,6 +472,10 @@ pub fn analyze(text: &str) -> LexAnalysis {
         }
     } else {
         for c in text.chars().chain(std::iter::once(' ')) {
+            if c.is_alphabetic() {
+                script_counts[crate::script_of(c)] += 1;
+                script_total += 1;
+            }
             let is_token = if c.is_ascii() {
                 c == '_' || c.is_ascii_alphanumeric()
             } else {
@@ -529,5 +541,5 @@ pub fn analyze(text: &str) -> LexAnalysis {
             lex_share[lang] = raw[lang] / total_weight;
         }
     }
-    LexAnalysis { lower, tokens, total_weight, normal_weight, lex_share }
+    LexAnalysis { lower, tokens, total_weight, normal_weight, lex_share, script_counts, script_total }
 }

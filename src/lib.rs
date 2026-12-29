@@ -8,19 +8,20 @@ mod features;
 mod lexicon;
 mod prof;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::path::Path;
 
-use features::{hash_tagged, point_hash, tokenize, trigram_hash_u32};
+use features::{hash_tagged, hash_tagged_bytes, point_hash, tokenize, trigram_hash_u32};
 use lexicon::{analyze, LexAnalysis};
 
 const MAX_LANGS: usize = 128;
 const SALT: u64 = 0x243F6A8885A308D3;
 const Q_SCALE: f32 = 1024.0;
 const INV_Q: f32 = 1.0 / Q_SCALE;
-const SCRIPT_COUNT: usize = 22;
+pub(crate) const SCRIPT_COUNT: usize = 22;
 const SCRIPT_WEIGHT: f32 = 4.0;
 
 #[derive(Default)]
@@ -52,7 +53,7 @@ fn token_weight(an: &LexAnalysis, i: usize) -> f32 {
 // Generic Unicode script priors for all languages
 // ---------------------------------------------------------------------------
 #[inline]
-fn script_of(c: char) -> usize {
+pub(crate) fn script_of(c: char) -> usize {
     match c as u32 {
         0x0041..=0x024F | 0x1E00..=0x1EFF => 0, // Latin
         0x0400..=0x052F => 1,                   // Cyrillic
@@ -98,6 +99,12 @@ impl ScriptModel {
                 total += 1;
             }
         }
+        self.add_scores_counts(&counts, total, scores, weight);
+    }
+
+    #[inline]
+    fn add_scores_counts(&self, counts: &[u32; SCRIPT_COUNT], total: u32,
+                         scores: &mut [f32; MAX_LANGS], weight: f32) {
         if total == 0 {
             return;
         }
@@ -186,30 +193,126 @@ fn bigram_feature_hash(a: &str, b: &str) -> u64 {
     let mut h = 0xcbf29ce484222325u64;
     h ^= 13u64;
     h = h.wrapping_mul(0x100000001b3);
-    for c in a.chars() {
-        h ^= c as u32 as u64;
+    if a.is_ascii() && b.is_ascii() {
+        for &c in a.as_bytes() {
+            h ^= c as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0x1f;
         h = h.wrapping_mul(0x100000001b3);
-    }
-    h ^= 0x1f;
-    h = h.wrapping_mul(0x100000001b3);
-    for c in b.chars() {
-        h ^= c as u32 as u64;
+        for &c in b.as_bytes() {
+            h ^= c as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    } else {
+        for c in a.chars() {
+            h ^= c as u32 as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0x1f;
         h = h.wrapping_mul(0x100000001b3);
+        for c in b.chars() {
+            h ^= c as u32 as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
     }
     h
 }
 
-fn token_llr_features_weighted(
+#[inline(always)]
+fn feature_max_n(feat_mode: u32) -> usize {
+    if feat_mode & 64 != 0 {
+        4
+    } else if feat_mode & 128 != 0 {
+        5
+    } else if feat_mode & 16 != 0 {
+        6
+    } else if feat_mode & 32 != 0 {
+        8
+    } else {
+        10
+    }
+}
+
+#[inline(always)]
+fn push_feat(hashes: &mut Vec<u64>, mults: &mut Vec<u32>, h: u64, mult: u32) {
+    if let Some(&last) = hashes.last() {
+        if last == h {
+            let n = mults.len() - 1;
+            mults[n] += mult;
+            return;
+        }
+    }
+    hashes.push(h);
+    mults.push(mult);
+}
+
+/// ASCII token feature extraction: identical hashes to the char path, without
+/// UTF-8 decoding or `Vec<char>` copies.
+fn token_llr_features_ascii(
     token: &str,
-    chars: &mut Vec<char>,
-    padded: &mut Vec<char>,
-    out: &mut Vec<u64>,
+    padded: &mut Vec<u8>,
+    hashes: &mut Vec<u64>,
+    mults: &mut Vec<u32>,
     word_mult: u32,
     long_mult: u32,
     feat_mode: u32,
+    max_n: usize,
 ) {
-    out.clear();
+    hashes.clear();
+    mults.clear();
+    let run = token.as_bytes();
     let affix_mult = ((feat_mode >> 12) & 7).max(1);
+    let word_mult = word_mult.max(1);
+    let long_mult = long_mult.max(1);
+
+    if feat_mode & 1 != 0 {
+        for &b in run {
+            push_feat(hashes, mults, hash_tagged_bytes(2, &[b]), 1);
+        }
+    }
+    if run.len() >= 2 {
+        push_feat(hashes, mults, hash_tagged_bytes(1, run), word_mult);
+    }
+    padded.clear();
+    padded.push(b'^');
+    padded.extend_from_slice(run);
+    padded.push(b'$');
+    for n in 2..=max_n {
+        if padded.len() >= n {
+            let base_mult = if n >= 5 { long_mult } else { 1 };
+            let tag = n as u8 + 1;
+            for w in padded.windows(n) {
+                let is_affix = w[0] == b'^' || w[n - 1] == b'$';
+                let mult = if is_affix && affix_mult > 1 { base_mult * affix_mult } else { base_mult };
+                push_feat(hashes, mults, hash_tagged_bytes(tag, w), mult);
+            }
+        }
+    }
+    if feat_mode & 2 != 0 && padded.len() >= 3 {
+        for i in 0..padded.len() - 2 {
+            let pair = [padded[i], padded[i + 2]];
+            push_feat(hashes, mults, hash_tagged_bytes(12, &pair), 1);
+        }
+    }
+}
+
+fn token_llr_features_chars(
+    token: &str,
+    chars: &mut Vec<char>,
+    padded: &mut Vec<char>,
+    hashes: &mut Vec<u64>,
+    mults: &mut Vec<u32>,
+    word_mult: u32,
+    long_mult: u32,
+    feat_mode: u32,
+    max_n: usize,
+) {
+    hashes.clear();
+    mults.clear();
+    let affix_mult = ((feat_mode >> 12) & 7).max(1);
+    let word_mult = word_mult.max(1);
+    let long_mult = long_mult.max(1);
     chars.clear();
     chars.extend(token.chars());
     let mut i = 0usize;
@@ -221,13 +324,13 @@ fn token_llr_features_weighted(
             }
             let run = &chars[start..i];
             for &c in run {
-                out.push(hash_tagged(5, &[c]));
+                push_feat(hashes, mults, hash_tagged(5, &[c]), 1);
             }
             for w in run.windows(2) {
-                out.push(hash_tagged(6, w));
+                push_feat(hashes, mults, hash_tagged(6, w), 1);
             }
             for w in run.windows(3) {
-                out.push(hash_tagged(7, w));
+                push_feat(hashes, mults, hash_tagged(7, w), 1);
             }
         } else {
             let start = i;
@@ -237,51 +340,73 @@ fn token_llr_features_weighted(
             let run = &chars[start..i];
             if feat_mode & 1 != 0 {
                 for &c in run {
-                    out.push(hash_tagged(2, &[c]));
+                    push_feat(hashes, mults, hash_tagged(2, &[c]), 1);
                 }
             }
             if run.len() >= 2 {
-                let h = hash_tagged(1, run);
-                for _ in 0..word_mult.max(1) {
-                    out.push(h);
-                }
+                push_feat(hashes, mults, hash_tagged(1, run), word_mult);
             }
             padded.clear();
             padded.push('^');
             padded.extend_from_slice(run);
             padded.push('$');
-            let max_n = if feat_mode & 64 != 0 {
-                4usize
-            } else if feat_mode & 128 != 0 {
-                5usize
-            } else if feat_mode & 16 != 0 {
-                6usize
-            } else if feat_mode & 32 != 0 {
-                8usize
-            } else {
-                10usize
-            };
             for n in 2..=max_n {
                 if padded.len() >= n {
-                    let base_mult = if n >= 5 { long_mult.max(1) } else { 1 };
+                    let base_mult = if n >= 5 { long_mult } else { 1 };
                     for w in padded.windows(n) {
                         let is_affix = w.first() == Some(&'^') || w.last() == Some(&'$');
                         let mult = if is_affix && affix_mult > 1 { base_mult * affix_mult } else { base_mult };
-                        let h = hash_tagged(n as u8 + 1, w);
-                        for _ in 0..mult {
-                            out.push(h);
-                        }
+                        push_feat(hashes, mults, hash_tagged(n as u8 + 1, w), mult);
                     }
                 }
             }
             if feat_mode & 2 != 0 && padded.len() >= 3 {
                 for i in 0..padded.len() - 2 {
                     let pair = [padded[i], padded[i + 2]];
-                    out.push(hash_tagged(12, &pair));
+                    push_feat(hashes, mults, hash_tagged(12, &pair), 1);
                 }
             }
         }
     }
+}
+
+#[inline(always)]
+fn prefetch_read<T>(p: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::x86_64::_mm_prefetch(p as *const i8, std::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = p;
+    }
+}
+
+#[derive(Default)]
+struct LlrScratch {
+    chars: Vec<char>,
+    padded_chars: Vec<char>,
+    padded_bytes: Vec<u8>,
+    hashes: Vec<u64>,
+    mults: Vec<u32>,
+    cells: Vec<u32>,
+    starts: Vec<u32>,
+    ends: Vec<u32>,
+    mfacs: Vec<f32>,
+}
+
+thread_local! {
+    static LLR_SCRATCH: RefCell<LlrScratch> = RefCell::new(LlrScratch {
+        chars: Vec::with_capacity(32),
+        padded_chars: Vec::with_capacity(40),
+        padded_bytes: Vec::with_capacity(44),
+        hashes: Vec::with_capacity(64),
+        mults: Vec::with_capacity(64),
+        cells: Vec::with_capacity(64),
+        starts: Vec::with_capacity(64),
+        ends: Vec::with_capacity(64),
+        mfacs: Vec::with_capacity(64),
+    });
 }
 
 struct AlgoModel {
@@ -325,7 +450,7 @@ impl AlgoModel {
         if wsum > 0.0 {
             for l in 0..self.langs { out[l] = self.missing[l] + delta[l] / wsum; }
         }
-        script.add_scores(text, &mut out, SCRIPT_WEIGHT);
+        script.add_scores_counts(&an.script_counts, an.script_total, &mut out, SCRIPT_WEIGHT);
         out
     }
 }
@@ -363,46 +488,103 @@ impl SparseLlrModel {
 
     fn llr_scores_from_an(&self, an: &LexAnalysis) -> [f32; MAX_LANGS] {
         let _prof = crate::prof::scope("llr::scores");
-        let mut out = [0.0f32; MAX_LANGS];
-        if an.all_tech_or_empty() { return out; }
+        if an.all_tech_or_empty() { return [0.0f32; MAX_LANGS]; }
+        LLR_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            self.llr_scores_inner(an, &mut scratch)
+        })
+    }
+
+    fn llr_scores_inner(&self, an: &LexAnalysis, scratch: &mut LlrScratch) -> [f32; MAX_LANGS] {
         const SHIFT: u32 = 7;
         const LANG_MASK: u32 = (1 << SHIFT) - 1;
+        let mut out = [0.0f32; MAX_LANGS];
         let mut scores = [0.0f32; MAX_LANGS];
         let mut wsum = 0.0f32;
         let mut bias_scale = 0.0f32;
-        let mut chars = Vec::with_capacity(32);
-        let mut padded = Vec::with_capacity(40);
-        let mut feats = Vec::with_capacity(64);
-        let bigram_mult = ((self.feat_mode >> 8) & 7) as usize;
+        let bigram_mult = ((self.feat_mode >> 8) & 7) as u32;
+        let max_n = feature_max_n(self.feat_mode);
+        let simple_norm = self.norm_exp == 1.0;
         for i in 0..an.len() {
             let token = an.token(i);
             let weight = token_weight(an, i);
-            token_llr_features_weighted(token, &mut chars, &mut padded, &mut feats,
-                self.word_mult, self.long_mult, self.feat_mode);
+            if token.is_ascii() {
+                token_llr_features_ascii(
+                    token,
+                    &mut scratch.padded_bytes,
+                    &mut scratch.hashes,
+                    &mut scratch.mults,
+                    self.word_mult,
+                    self.long_mult,
+                    self.feat_mode,
+                    max_n,
+                );
+            } else {
+                token_llr_features_chars(
+                    token,
+                    &mut scratch.chars,
+                    &mut scratch.padded_chars,
+                    &mut scratch.hashes,
+                    &mut scratch.mults,
+                    self.word_mult,
+                    self.long_mult,
+                    self.feat_mode,
+                    max_n,
+                );
+            }
             if i > 0 && bigram_mult > 0 {
                 let bh = bigram_feature_hash(an.token(i - 1), token);
-                for _ in 0..bigram_mult { feats.push(bh); }
+                push_feat(&mut scratch.hashes, &mut scratch.mults, bh, bigram_mult);
             }
-            if feats.is_empty() { continue; }
-            let f = feats.len() as f32;
-            let factor = weight * self.norm_scale / f.powf(self.norm_exp);
-            bias_scale += weight * self.norm_scale * f.powf(1.0 - self.norm_exp);
-            let mut fi = 0usize;
-            while fi < feats.len() {
-                let hash = feats[fi];
-                let mut mult = 1usize;
-                while fi + mult < feats.len() && feats[fi + mult] == hash { mult += 1; }
-                let cell = point_hash(hash, self.w, self.h, SALT) as usize;
+            if scratch.hashes.is_empty() { continue; }
+            let total: usize = scratch.mults.iter().map(|&m| m as usize).sum();
+            let f = total as f32;
+            let (factor, bias_add) = if simple_norm {
+                (weight * self.norm_scale / f, weight * self.norm_scale)
+            } else {
+                (
+                    weight * self.norm_scale / f.powf(self.norm_exp),
+                    weight * self.norm_scale * f.powf(1.0 - self.norm_exp),
+                )
+            };
+            bias_scale += bias_add;
+            scratch.cells.clear();
+            scratch.starts.clear();
+            scratch.ends.clear();
+            scratch.mfacs.clear();
+            for (&hash, &mult) in scratch.hashes.iter().zip(scratch.mults.iter()) {
+                scratch.cells.push(point_hash(hash, self.w, self.h, SALT));
+                scratch.mfacs.push(factor * mult as f32);
+            }
+            let nfeat = scratch.cells.len();
+            let off_ptr = self.offsets.as_ptr();
+            let ent_ptr = self.entries.as_ptr();
+            let ent_len = self.entries.len();
+            const PF: usize = 8;
+            for idx in 0..nfeat {
+                if idx + PF < nfeat {
+                    let c = scratch.cells[idx + PF] as usize;
+                    prefetch_read(unsafe { off_ptr.add(c * 3) });
+                }
+                let cell = scratch.cells[idx] as usize;
                 let start = u24_at(&self.offsets, cell);
                 let end = u24_at(&self.offsets, cell + 1);
-                let mfac = factor * mult as f32;
+                scratch.starts.push(start as u32);
+                scratch.ends.push(end as u32);
+                if start < ent_len {
+                    prefetch_read(unsafe { ent_ptr.add(start) });
+                }
+            }
+            for idx in 0..nfeat {
+                let start = scratch.starts[idx] as usize;
+                let end = scratch.ends[idx] as usize;
+                let mfac = scratch.mfacs[idx];
                 for &entry in &self.entries[start..end] {
                     let e = entry as u32;
                     let lang = (e & LANG_MASK) as usize;
                     let adj = (e >> SHIFT) as f32;
                     scores[lang] += adj * mfac;
                 }
-                fi += mult;
             }
             wsum += weight;
         }
@@ -416,14 +598,14 @@ impl SparseLlrModel {
         out
     }
 
-    fn classify_params_an(&self, an: &LexAnalysis, text: &str, script: &ScriptModel,
+    fn classify_params_an(&self, an: &LexAnalysis, script: &ScriptModel,
                           llr_scale: f32, script_weight: f32) -> [f32; MAX_LANGS] {
         let mut out = self.llr_scores_from_an(an);
         if an.all_tech_or_empty() { return out; }
         if (llr_scale - 1.0).abs() > 1e-6 {
             for l in 0..self.langs { out[l] *= llr_scale; }
         }
-        script.add_scores(text, &mut out, script_weight);
+        script.add_scores_counts(&an.script_counts, an.script_total, &mut out, script_weight);
         out
     }
 }
@@ -809,23 +991,31 @@ impl LanguageDetector {
     }
 
     fn raw_scores(&self, t: &str) -> [f32; MAX_LANGS] {
+        if t.is_empty() { return [0.0f32; MAX_LANGS]; }
         let langs = LANGUAGES.len();
         let sm = &self.model.sparse;
         let algo = &self.model.algo;
         let script = &self.model.script;
-        let has_ws = t.contains(' ') || t.contains('\t') || t.contains('\n');
+        let has_ws = t.as_bytes().iter().any(|&b| b == b' ' || b == b'\t' || b == b'\n');
         let mut sc;
         let mut an_opt = None;
-        if t.chars().any(is_cjk) {
+        if !t.is_ascii() && t.chars().any(is_cjk) {
             sc = algo.classify(t, script);
         } else {
             let an = analyze(t);
-            sc = sm.classify_params_an(&an, t, script, self.model.aux_scale, self.model.aux_script);
+            sc = sm.classify_params_an(&an, script, self.model.aux_scale, self.model.aux_script);
             an_opt = Some(an);
         }
         if !has_ws {
-            let key = t.trim().to_lowercase();
-            if let Some(es) = self.freq.get(freq_word_hash(&key)) {
+            let owned;
+            let key: &str = match &an_opt {
+                Some(an) if an.len() == 1 && an.lower.len() == t.len() => an.lower.as_str(),
+                _ => {
+                    owned = t.trim().to_lowercase();
+                    owned.as_str()
+                }
+            };
+            if let Some(es) = self.freq.get(freq_word_hash(key)) {
                 let mut q = [-4.0f32; MAX_LANGS];
                 for &(li, q8) in es {
                     if (li as usize) < langs { q[li as usize] = (q8 as f32) / 127.0 * 4.0; }
@@ -835,15 +1025,18 @@ impl LanguageDetector {
         } else {
             let mut sum_q = [0.0f32; MAX_LANGS];
             let mut matched = 0usize;
+            let mut add_entries = |es: &[(u8, i8)]| {
+                for &(li, q8) in es {
+                    if (li as usize) < langs {
+                        sum_q[li as usize] += (q8 as f32) / 127.0 * 4.0 + 4.0;
+                    }
+                }
+                matched += 1;
+            };
             let used_toks = if let Some(an) = &an_opt {
                 for i in 0..an.len() {
                     if let Some(es) = self.freq.get(freq_word_hash(an.token(i))) {
-                        let mut q = [-4.0f32; MAX_LANGS];
-                        for &(li, q8) in es {
-                            if (li as usize) < langs { q[li as usize] = (q8 as f32) / 127.0 * 4.0; }
-                        }
-                        for l in 0..langs { sum_q[l] += q[l]; }
-                        matched += 1;
+                        add_entries(es);
                     }
                 }
                 an.len()
@@ -851,12 +1044,7 @@ impl LanguageDetector {
                 let toks = tokenize(t);
                 for tok in &toks {
                     if let Some(es) = self.freq.get(freq_word_hash(tok)) {
-                        let mut q = [-4.0f32; MAX_LANGS];
-                        for &(li, q8) in es {
-                            if (li as usize) < langs { q[li as usize] = (q8 as f32) / 127.0 * 4.0; }
-                        }
-                        for l in 0..langs { sum_q[l] += q[l]; }
-                        matched += 1;
+                        add_entries(es);
                     }
                 }
                 toks.len()
@@ -864,14 +1052,33 @@ impl LanguageDetector {
             if matched > 0 && used_toks > 0 {
                 let beta = if used_toks <= 2 { self.freq_beta_pairs } else { self.freq_beta_sent };
                 let scale = beta / used_toks as f32;
-                for l in 0..langs { sc[l] += sum_q[l] * scale; }
+                let base = -(matched as f32) * 4.0;
+                for l in 0..langs { sc[l] += (sum_q[l] + base) * scale; }
             }
         }
         sc
     }
 
+    /// Fast argmax-only path: returns the best language without softmax confidence.
+    /// Fast argmax-only path: returns the best language without softmax confidence.
+    pub fn detect_lang(&self, text: &str) -> Option<&'static str> {
+        if text.is_empty() { return None; }
+        let sc = self.raw_scores(text);
+        let langs = LANGUAGES.len();
+        let mut best = 0usize;
+        let mut best_v = sc[0];
+        let mut any = best_v != 0.0;
+        for i in 1..langs {
+            let v = sc[i];
+            any |= v != 0.0;
+            if v > best_v { best_v = v; best = i; }
+        }
+        if !any { return None; }
+        Some(LANGUAGES[best])
+    }
+
     pub fn detect(&self, text: &str) -> Option<Detection> {
-        if text.trim().is_empty() { return None; }
+        if text.is_empty() { return None; }
         let sc = self.raw_scores(text);
         let langs = LANGUAGES.len();
         if sc[..langs].iter().all(|&v| v == 0.0) { return None; }
@@ -889,7 +1096,7 @@ impl LanguageDetector {
     }
 
     pub fn detect_all(&self, text: &str) -> Vec<Detection> {
-        if text.trim().is_empty() { return Vec::new(); }
+        if text.is_empty() { return Vec::new(); }
         let sc = self.raw_scores(text);
         let langs = LANGUAGES.len();
         if sc[..langs].iter().all(|&v| v == 0.0) { return Vec::new(); }
