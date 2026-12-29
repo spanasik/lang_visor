@@ -1,0 +1,19 @@
+{
+  "format": "LVP2+zstd",
+  "source_lvf2": "global_freq_k50000_plus_ext5_tiered_easy10.bin",
+  "preprocess": "delta64 hashes + 8 byte-shuffled planes + separate k/lang/q streams",
+  "zstd_cmd": "zstd --ultra -22 --long=27 -T0 -f p2.lvp2 -o out.bin.zst",
+  "zstd_version": "1.6.0",
+  "words": 4398382,
+  "entries": 5571474,
+  "lvf2_bytes": 43398247,
+  "lvp2_bytes": 50728402,
+  "zst_bytes": 29607397,
+  "ratio": 0.6822,
+  "saved_bytes": 13790850,
+  "load_ms_uncompressed": 66.7,
+  "load_ms_compressed": 180.2,
+  "load_ws_mb_compressed": 69.3,
+  "load_private_mb_compressed": 67.8,
+  "load_peak_ws_mb_compressed": 117.7
+}

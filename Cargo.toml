@@ -1,0 +1,15 @@
+[package]
+name = "lang_visor"
+version = "0.0.1"
+edition = "2021"
+license-file = "LICENSE"
+description = "Fast compact 76-language identifier (zero-shot sparse LLR + compressed artifacts)"
+
+[dependencies]
+ruzstd = "0.9.1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

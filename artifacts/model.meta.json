@@ -1,0 +1,18 @@
+{
+  "format": "LVM2+zstd",
+  "serialize": "Rust save_model_bundle: header+lang_bias+algo_missing+script_logp+cell_counts(u8)+entries_low/high(u8)+algo sorted keys/counts/langs/q",
+  "zstd_cmd": "zstd --ultra -22 --long=27 -T0 -f model_v4.lvm2 -o model_v4.lvm2.zst",
+  "zstd_version": "1.6.0",
+  "lvm2_bytes": 33209977,
+  "zst_bytes": 19862646,
+  "ratio": 0.5980,
+  "saved_bytes": 13347331,
+  "sparse_entries": 14268836,
+  "algo_entries": 77824,
+  "load_ms_raw": 28.1,
+  "load_ms_zst": 167.4,
+  "ws_mb_model_zst": 45.3,
+  "private_mb_model_zst": 42.8,
+  "peak_ws_mb_model_zst": 79.5,
+  "file_sha256": "see model file"
+}
