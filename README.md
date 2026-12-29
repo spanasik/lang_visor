@@ -186,17 +186,17 @@ All measurements below are on the same machine and the same
 `zeroshot_test.tsv` corpus (224,583 rows, 76 languages), single-threaded,
 excluding artifact loading unless noted.
 
-| Parameter | lingua-rs 1.8.0 | ELDC (a0301db) | LangIdentify lite | LangIdentify full | lang_visor 0.0.5 Full76 |
-|---|---:|---:|---:|---:|---:|
-| Disk (models/executable) | ~290–300 MB | 23 MB (exe) | 25 MB (exe) | 97 MB (exe) | **43.68 MiB** |
-| Working Set | 165.9 MB | **29.1 MB** | 206.4 MB | 1880.2 MB | 98.3 MB |
-| Private memory | **7.9 MB** | **5.0 MB** | 183.6 MB | 1842.1 MB | 101.1 MB |
-| Total (224,583 rows) | 115.896 s | **0.139 s** | 1.07–1.12 s | 1.35–1.38 s | 1.555 s |
-| Mean latency | 516.1 µs | **0.62 µs*** | 4.8–5.0 µs | 6.0–6.2 µs | 6.9 µs |
-| p50 | 251.0 µs | n/a* | 1.9–2.0 µs | 2.3 µs | **1.8 µs** |
-| p95 | 2177.5 µs | n/a* | 19.2–20.2 µs | 25.0–25.6 µs | 28.9 µs |
-| p99 | 3053.3 µs | n/a* | 28.3–29.6 µs | 37.2–38.3 µs | 48.9 µs |
-| Throughput | ~1.9k rows/s | **~1.62M rows/s*** | ~200–210k rows/s | ~163–166k rows/s | ~144k rows/s |
+| Parameter | lingua-rs 1.8.0 | ELDC (a0301db) | LangIdentify lite | LangIdentify full | CLD3 (b48dc46) | lang_visor 0.0.5 Full76 |
+|---|---:|---:|---:|---:|---:|---:|
+| Disk (models/executable) | ~290–300 MB | 23 MB (exe) | 25 MB (exe) | 97 MB (exe) | **0.6 MB (exe)** | 43.68 MiB |
+| Working Set | 165.9 MB | 29.1 MB | 206.4 MB | 1880.2 MB | **8.6 MB** | 98.3 MB |
+| Private memory | 7.9 MB | 5.0 MB | 183.6 MB | 1842.1 MB | **4.4 MB** | 101.1 MB |
+| Total (224,583 rows) | 115.896 s | **0.139 s** | 1.07–1.12 s | 1.35–1.38 s | 7.150 s | 1.555 s |
+| Mean latency | 516.1 µs | **0.62 µs*** | 4.8–5.0 µs | 6.0–6.2 µs | 31.84 µs | 6.9 µs |
+| p50 | 251.0 µs | n/a* | 1.9–2.0 µs | 2.3 µs | 19.1 µs | **1.8 µs** |
+| p95 | 2177.5 µs | n/a* | 19.2–20.2 µs | 25.0–25.6 µs | 82.7 µs | 28.9 µs |
+| p99 | 3053.3 µs | n/a* | 28.3–29.6 µs | 37.2–38.3 µs | 107.3 µs | 48.9 µs |
+| Throughput | ~1.9k rows/s | **~1.62M rows/s*** | ~200–210k rows/s | ~163–166k rows/s | ~31k rows/s | ~144k rows/s |
 
 \* ELDC is a C CLI that reads one text per line and writes one language code per
 line; its total/mean/throughput are end-to-end batch numbers, so per-row
@@ -209,8 +209,9 @@ Methodology: lang_visor numbers come from `examples/eval.rs` (TSV parsing,
 preloaded high-accuracy all-language benchmark; ELDC from its CLI
 (`eldc < input.txt > codes.txt`); LangIdentify (Rust crate 0.1.0, commit
 `f3d9925`, Apache-2.0) from a local standalone harness using its embedded
-model data (lite and full features). The harnesses are not byte-for-byte
-identical.
+model data (lite and full features); CLD3 (`b48dc46`, Apache-2.0) from a local
+MSVC/CMake build (`COMPILER_MSVC`/`PROTOBUF_USE_DLLS`, protobuf 5.29 + abseil).
+The harnesses are not byte-for-byte identical.
 
 ### Accuracy on the same test set
 
@@ -229,6 +230,10 @@ accuracy reports):
 | lang_visor 0.0.5 Full76 on ELDC's 54 | 159,781 | 54 | 91.0071% | — | — | — |
 | **lang_visor 0.0.5 Fast54 on ELDC's 54** | 159,781 | 54 | **93.1876%** | 85.2755% | 94.9714% | 99.2848% |
 | lang_visor 0.0.5 Fast54 on LangIdentify's 53 | 156,781 | 53 | **93.1356%** | — | — | — |
+| CLD3 (70-lang overlap) | 206,583 | 70/76 (`az,be,lg,nn,tn,ts` unsupported) | 68.7869% | 47.1199% | 65.7760% | 93.1103% |
+| lang_visor 0.0.5 Full76 on CLD3's 70 | 206,583 | 70 | **89.9929%** | — | — | — |
+| CLD3 (52-lang overlap with Fast54) | 153,781 | 52 | 71.1297% | 51.1326% | 68.7927% | 93.4466% |
+| lang_visor 0.0.5 Fast54 on CLD3's 52 | 153,781 | 52 | **93.1123%** | — | — | — |
 
 ELDC supports 60 languages, of which 54 overlap with our 76; in particular
 `id`, `bs`, and `nn` are absent, and Norwegian is a single `no` class. Counting
@@ -251,6 +256,16 @@ lite and full models score 83.9173% and 86.5261%. The full model reaches
 ~1.9 GB RAM, loads in ~7.2 s, and ships as a 97 MB executable (lite: 25 MB
 executable, 206 MB WS, 1.45–1.49 s load, 87.4206% overlap accuracy). All
 numbers are single-threaded on the same machine/corpus.
+
+CLD3 (commit `b48dc46`) is a tiny neural n-gram classifier: ~0.6 MB executable,
+8.6 MB WS, 4.4 MB private, ~0.06 ms load. It supports 70 of our 76 languages
+(`az,be,lg,nn,tn,ts` unsupported); `iw`→`he`, `fil`→`tl`, `no`→`nb`, and
+`*-Latn` mapped to the base code. On all 224,583 rows with unsupported
+languages counted wrong it scores 65.4831%. On the 70-language overlap:
+68.7869% overall (single 47.1199 / pairs 65.7760 / sentences 93.1103),
+30.96 µs mean, p50/p95/p99 18.4/81.5/114.7 µs, total 6.396 s; our Full76
+scores 89.9929% on the same 70 languages (8.2 µs mean, p50/p95/p99
+2.2/34.4/56.1 µs, total 1.700 s).
 
 ## Data and licenses
 
