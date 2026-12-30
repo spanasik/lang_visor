@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 #![allow(dead_code)]
-//! lang_visor 0.0.7 — fast compact 76-language identifier.
+//! lang_visor 0.0.8 — fast compact language identifier (Full76, Fast54, Tiny54).
 //! Runtime crate: loads compressed LVM2 model + LVP2 frequency table artifacts.
 
 mod features;
 mod lexicon;
 mod prof;
+mod tiny;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -16,6 +17,7 @@ use std::path::Path;
 
 use features::{hash_tagged, hash_tagged_bytes, point_hash, tokenize, trigram_hash_u32};
 use lexicon::{analyze, LexAnalysis};
+use tiny::{TinyModel, TINY_LANGS};
 
 const MAX_LANGS: usize = 128;
 const SALT: u64 = 0x243F6A8885A308D3;
@@ -1805,17 +1807,19 @@ pub enum ModelVariant {
     Full76,
     /// Smaller 54-language ELDC-overlap model (93.1469% on its subset).
     Fast54,
+    /// Ultra-compact 54-language presence-voting byte n-gram model (87.0191% on its subset).
+    Tiny54,
 }
 
 impl ModelVariant {
     pub fn name(self) -> &'static str {
-        match self { ModelVariant::Full76 => "full76", ModelVariant::Fast54 => "fast54" }
+        match self { ModelVariant::Full76 => "full76", ModelVariant::Fast54 => "fast54", ModelVariant::Tiny54 => "tiny54" }
     }
 
     pub fn languages(self) -> &'static [&'static str] {
         match self {
             ModelVariant::Full76 => &LANGUAGES,
-            ModelVariant::Fast54 => &LANGUAGES_FAST,
+            ModelVariant::Fast54 | ModelVariant::Tiny54 => &LANGUAGES_FAST,
         }
     }
 }
@@ -1827,9 +1831,13 @@ pub struct Detection {
     pub confidence: f32,
 }
 
+enum ModelBackend {
+    Dense { model: LoadedModel, freq: WordFreqTable },
+    Tiny(TinyModel),
+}
+
 pub struct LanguageDetector {
-    model: LoadedModel,
-    freq: WordFreqTable,
+    backend: ModelBackend,
     languages: &'static [&'static str],
     freq_beta: f32,
     freq_beta_pairs: f32,
@@ -1858,12 +1866,35 @@ impl LanguageDetector {
         let d = dir.as_ref();
         let tech = d.join("data/tech_tokens.txt");
         if tech.exists() { let _ = lexicon::load_tech_tokens_from_file(&tech); }
+        if variant == ModelVariant::Tiny54 {
+            let model = d.join("artifacts/variants/tiny54/model.trz1");
+            return Self::from_tiny_path(&model, variant.languages());
+        }
         let model = match variant {
             ModelVariant::Full76 => d.join("artifacts/model.lvm2.zst"),
             ModelVariant::Fast54 => d.join("artifacts/variants/fast54/model.lvm2.zst"),
+            ModelVariant::Tiny54 => unreachable!(),
         };
         let freq = d.join("artifacts/freq_table.lvp2.zst");
         Self::from_paths_with_languages(&model, &freq, variant.languages())
+    }
+
+    fn from_tiny_model(model: TinyModel, languages: &'static [&'static str]) -> Result<Self, String> {
+        if model.langs() != languages.len() {
+            return Err(format!("tiny model has {} languages, expected {}", model.langs(), languages.len()));
+        }
+        Ok(Self {
+            backend: ModelBackend::Tiny(model),
+            languages,
+            freq_beta: 0.0,
+            freq_beta_pairs: 0.0,
+            freq_beta_sent: 0.0,
+        })
+    }
+
+    fn from_tiny_path(path: &Path, languages: &'static [&'static str]) -> Result<Self, String> {
+        let model = TinyModel::from_path(path)?;
+        Self::from_tiny_model(model, languages)
     }
 
     fn from_loaded(mut model: LoadedModel, freq: WordFreqTable, languages: &'static [&'static str]) -> Result<Self, String> {
@@ -1876,7 +1907,13 @@ impl LanguageDetector {
         }
         let freq = remap_freq_for_languages(freq, languages)?;
         let (single, pairs, sentences) = if chunk { (30.0, 10.0, 0.0) } else { (12.0, 6.0, 0.25) };
-        Ok(Self { model, freq, languages, freq_beta: single, freq_beta_pairs: pairs, freq_beta_sent: sentences })
+        Ok(Self {
+            backend: ModelBackend::Dense { model, freq },
+            languages,
+            freq_beta: single,
+            freq_beta_pairs: pairs,
+            freq_beta_sent: sentences,
+        })
     }
 
     /// Load the compressed model and frequency-table artifacts from in-memory bytes.
@@ -1907,12 +1944,24 @@ impl LanguageDetector {
     #[cfg(feature = "bundled")]
     pub fn new_variant(variant: ModelVariant) -> Result<Self, String> {
         let _ = lexicon::load_tech_tokens_from_str(include_str!("../data/tech_tokens.txt"));
+        if variant == ModelVariant::Tiny54 {
+            let bytes: &[u8] = include_bytes!("../artifacts/variants/tiny54/model.trz1");
+            let model = TinyModel::from_bytes(bytes)?;
+            return Self::from_tiny_model(model, variant.languages());
+        }
         let model: &[u8] = match variant {
             ModelVariant::Full76 => include_bytes!("../artifacts/model.lvm2.zst"),
             ModelVariant::Fast54 => include_bytes!("../artifacts/variants/fast54/model.lvm2.zst"),
+            ModelVariant::Tiny54 => unreachable!(),
         };
         let freq: &[u8] = include_bytes!("../artifacts/freq_table.lvp2.zst");
         Self::from_bytes_with_languages(model, freq, variant.languages())
+    }
+
+    /// Load a Tiny54 model from in-memory TRZ1 bytes (raw artifact or xz streams inside TRZ1).
+    pub fn from_tiny_bytes(model: &[u8]) -> Result<Self, String> {
+        let model = TinyModel::from_bytes(model)?;
+        Self::from_tiny_model(model, &LANGUAGES_FAST)
     }
 
     pub fn from_paths(model_path: &Path, freq_path: &Path) -> Result<Self, String> {
@@ -1920,6 +1969,9 @@ impl LanguageDetector {
     }
 
     pub fn from_paths_variant(model_path: &Path, freq_path: &Path, variant: ModelVariant) -> Result<Self, String> {
+        if variant == ModelVariant::Tiny54 {
+            return Self::from_tiny_path(model_path, variant.languages());
+        }
         Self::from_paths_with_languages(model_path, freq_path, variant.languages())
     }
 
@@ -1946,23 +1998,33 @@ impl LanguageDetector {
 
     fn raw_scores(&self, t: &str) -> [f32; MAX_LANGS] {
         if t.is_empty() { return [0.0f32; MAX_LANGS]; }
-        let sm = &self.model.sparse;
+        if let ModelBackend::Tiny(tiny) = &self.backend {
+            let mut out = [0.0f32; MAX_LANGS];
+            if let Ok(sc) = tiny.raw_scores(t) {
+                for i in 0..TINY_LANGS {
+                    out[i] = sc[i] as f32;
+                }
+            }
+            return out;
+        }
+        let ModelBackend::Dense { model, freq } = &self.backend else { unreachable!() };
+        let sm = &model.sparse;
         if sm.feat_mode & FEAT_CHUNK6 != 0 {
             return classify_fast_full(
                 sm,
-                &self.model.script,
-                &self.freq,
+                &model.script,
+                freq,
                 t,
                 self.freq_beta,
                 self.freq_beta_pairs,
                 self.freq_beta_sent,
-                self.model.aux_scale,
-                self.model.aux_script,
+                model.aux_scale,
+                model.aux_script,
             );
         }
         let langs = self.languages.len();
-        let algo = &self.model.algo;
-        let script = &self.model.script;
+        let algo = &model.algo;
+        let script = &model.script;
         let has_ws = t.as_bytes().iter().any(|&b| b == b' ' || b == b'\t' || b == b'\n');
         let mut sc;
         let mut an_opt = None;
@@ -1970,7 +2032,7 @@ impl LanguageDetector {
             sc = algo.classify(t, script);
         } else {
             let an = analyze(t);
-            sc = sm.classify_params_an(&an, script, self.model.aux_scale, self.model.aux_script);
+            sc = sm.classify_params_an(&an, script, model.aux_scale, model.aux_script);
             an_opt = Some(an);
         }
         if !has_ws {
@@ -1982,7 +2044,7 @@ impl LanguageDetector {
                     owned.as_str()
                 }
             };
-            if let Some(es) = self.freq.get(freq_word_hash(key)) {
+            if let Some(es) = freq.get(freq_word_hash(key)) {
                 let mut q = [-4.0f32; MAX_LANGS];
                 match es {
                     FreqEntries::One(li, q8) => {
@@ -2014,7 +2076,7 @@ impl LanguageDetector {
             };
             let used_toks = if let Some(an) = &an_opt {
                 for i in 0..an.len() {
-                    if let Some(es) = self.freq.get(freq_word_hash(an.token(i))) {
+                    if let Some(es) = freq.get(freq_word_hash(an.token(i))) {
                         add_entries(es);
                     }
                 }
@@ -2022,7 +2084,7 @@ impl LanguageDetector {
             } else {
                 let toks = tokenize(t);
                 for tok in &toks {
-                    if let Some(es) = self.freq.get(freq_word_hash(tok)) {
+                    if let Some(es) = freq.get(freq_word_hash(tok)) {
                         add_entries(es);
                     }
                 }

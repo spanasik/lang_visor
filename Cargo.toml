@@ -1,15 +1,16 @@
 [package]
 name = "lang_visor"
-version = "0.0.7"
+version = "0.0.8"
 edition = "2021"
 license-file = "LICENSE"
-description = "Fast compact 76-language identifier (zero-shot sparse LLR + compressed artifacts)"
+description = "Fast compact language identifier (Full76 sparse LLR; Fast54 and Tiny54 variants)"
 
 [features]
 default = ["bundled"]
 bundled = []
 
 [dependencies]
+lzma-rs = "0.3.0"
 ruzstd = "0.9.1"
 
 [profile.release]

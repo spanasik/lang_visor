@@ -1,4 +1,4 @@
-# lang_visor 0.0.7
+# lang_visor 0.0.8
 
 [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
 
@@ -25,15 +25,15 @@ fn main() -> Result<(), String> {
 smaller), disable default features and use `from_bytes` or `from_dir`:
 
 ```toml
-lang_visor = { version = "0.0.7", default-features = false }
+lang_visor = { version = "0.0.8", default-features = false }
 ```
 
 Available methods:
 
 - `LanguageDetector::new()` — embedded Full76 constructor; requires the
   `bundled` feature (enabled by default).
-- `LanguageDetector::new_variant(ModelVariant::Fast54)` — embedded 54-language
-  fast variant (also `ModelVariant::Full76`; requires `bundled`).
+- `LanguageDetector::new_variant(ModelVariant::Fast54 | ModelVariant::Tiny54)` —
+  embedded 54-language variants (also `ModelVariant::Full76`; requires `bundled`).
 - `LanguageDetector::from_bytes(model, freq)` — load compressed or raw
   artifact bytes in memory (e.g. from `include_bytes!`) for the full model.
 - `LanguageDetector::from_bytes_with_languages(model, freq, languages)` — same
@@ -41,8 +41,10 @@ Available methods:
   frequency table (frequency table is remapped automatically).
 - `LanguageDetector::from_dir(path)` — loads `artifacts/model.lvm2.zst`,
   `artifacts/freq_table.lvp2.zst`, and (if present) `data/tech_tokens.txt`.
-- `LanguageDetector::from_dir_variant(path, ModelVariant::Fast54)` /
-  `from_paths_variant(model, freq, variant)` — explicit variant loading.
+- `LanguageDetector::from_dir_variant(path, variant)` /
+  `from_paths_variant(model, freq, variant)` — explicit variant loading. For
+  `Tiny54`, only the model path is used (there is no shared frequency table).
+- `LanguageDetector::from_tiny_bytes(model)` — load Tiny54 `TRZ1` bytes in memory.
 - `LanguageDetector::from_paths(model, freq)` — explicit artifact paths.
 - `detect(&self, text) -> Option<Detection>` — best language, score, and
   softmax confidence; returns `None` for empty/tech-only input.
@@ -50,7 +52,7 @@ Available methods:
   without softmax confidence; returns `None` for empty/tech-only input.
 - `detect_all(&self, text) -> Vec<Detection>` — all 76 languages sorted by score.
 - `scores(&self, text) -> Vec<(&'static str, f32)>` — raw logits per language.
-- `with_betas(single, pairs, sentences)` — override frequency-reranker weights (for fast chunk models the sentence weight defaults to `0.0`, which disables sentence-level frequency lookups; pass a non-zero value to re-enable them).
+- `with_betas(single, pairs, sentences)` — override frequency-reranker weights for Full76/Fast54 (for fast chunk models the sentence weight defaults to `0.0`, which disables sentence-level frequency lookups; pass a non-zero value to re-enable them). No effect on Tiny54.
 - `languages(&self) -> &'static [&'static str]` — languages supported by the
   loaded detector (`LANGUAGES` or `LANGUAGES_FAST`).
 
@@ -62,19 +64,29 @@ Available methods:
 `ModelVariant::Full76` (default) supports all 76 languages. `ModelVariant::Fast54`
 is a smaller ELDC-overlap model covering 54 languages that are present in both
 our data and ELDC's label set (the six ELDC-only languages `am, kn, ku, lo, ml,
-or` are absent from our data; unsupported in Fast54: `af, bs, cy, eo, ga, id,
+or` are absent from our data; unsupported in Fast54/Tiny54: `af, bs, cy, eo, ga, id,
 kk, la, lb, lg, mi, mk, mn, nn, sn, so, st, sw, tn, ts, xh, zu`).
+`ModelVariant::Tiny54` covers the same 54 languages with an ultra-compact
+presence-voting byte n-gram + word-frequency model (0.94 MiB standalone, no
+shared frequency table).
 
 ```rust
 use lang_visor::{LanguageDetector, ModelVariant};
 
 let fast = LanguageDetector::new_variant(ModelVariant::Fast54)?;
-let lang = fast.detect_lang("Bonjour le monde");
+let fast_lang = fast.detect_lang("Bonjour le monde");
+
+let tiny = LanguageDetector::new_variant(ModelVariant::Tiny54)?;
+let tiny_lang = tiny.detect_lang("Bonjour le monde");
 ```
 
 The Fast54 model shares `artifacts/freq_table.lvp2.zst`; the frequency table's
 language indices are remapped to the 54-language order at load time. It is
-faster per call and much smaller, at the cost of the 22 languages above.
+faster per call and much smaller than Full76, at the cost of the 22 languages
+above. Tiny54 is a separate rule-table backend: it loads only its own 985,896 B
+artifact (~58–60 ms) and keeps ~16 MB working set, trading ~6.1 percentage
+points of accuracy on the 54-language test subset for ~33× less disk and
+~3× less memory than Fast54.
 
 <details>
 <summary>All 76 supported ISO 639-1 codes</summary>
@@ -98,9 +110,12 @@ cargo run --release --example mem
 ```
 
 `examples/eval.rs` reads the bundled `data/zeroshot_test.tsv.zst` by default
-(224,583 rows, 76 languages; 4.1 MB compressed). An alternative path can be passed
-as an argument. `examples/mem.rs` loads the artifacts and sleeps for 15 seconds
-for memory measurement.
+(224,583 rows, 76 languages; 4.1 MB compressed) and uses Full76. An alternative
+path and variant can be passed as arguments, e.g.
+`cargo run --release --example eval -- data/zeroshot_test.tsv.zst tiny54`
+(variants: `full76`, `fast54`, `tiny54`; non-full variants evaluate on their
+54-language subset). `examples/mem.rs` accepts the same variant name and sleeps
+for 15 seconds for memory measurement.
 
 ## Artifacts and size
 
@@ -108,23 +123,35 @@ for memory measurement.
 |---|---:|
 | `artifacts/model.lvm2.zst` (Full76) | 16,197,849 B (15.45 MiB) |
 | `artifacts/variants/fast54/model.lvm2.zst` (Fast54) | 2,755,923 B (2.63 MiB) |
-| `artifacts/freq_table.lvp2.zst` (shared) | 29,607,397 B (28.23 MiB) |
+| `artifacts/variants/tiny54/model.trz1` (Tiny54, standalone) | 985,896 B (0.94 MiB; 0.986 MB) |
+| `artifacts/freq_table.lvp2.zst` (shared Full76/Fast54) | 29,607,397 B (28.23 MiB) |
 | **Full76 + freq** | **45,805,246 B (43.68 MiB)** |
 | **Fast54 + freq** | **32,363,320 B (30.86 MiB)** |
-| **Both models + shared freq** | **48,561,169 B (46.31 MiB)** |
+| **Tiny54 (no shared freq)** | **985,896 B (0.94 MiB)** |
+| **All models + shared freq** | **49,547,065 B (47.25 MiB)** |
 
 - `model.lvm2.zst`: serialized `LVM2` (u8 cell counts, low/high byte planes of
   entries, ScriptModel, fast chunk feat_mode, aux parameters; CJK goes through
   LLR, AlgoModel tables are empty), compressed with `zstd --ultra -22 --long=27 -T0`.
 - `freq_table.lvp2.zst`: `LVP2` (delta64 hashes in 8 byte-shuffled planes plus
   separate `k/lang/q` streams), compressed with the same zstd settings.
-- Load: ~340–360 ms total (Full76; Fast54 ~280–300 ms); steady memory
-  ~90.5 MB WS / ~95.2 MB private for Full76 (Fast54 ~53.1 / 55.3 MB), peak during load ~155 MB (Fast54 ~163 MB). This is a heap-resident detector:
-  it is not a good fit for tiny CLI or WASM targets. With `bundled` enabled the
-  compressed artifacts are embedded in the consuming binary (~44 MiB for
-  Full76, ~31 MiB for Fast54).
-- `model.meta.json`, `variants/fast54/model.meta.json`, and `freq_table.meta.json`
-  contain format and size metadata.
+- `variants/tiny54/model.trz1`: `TRZ1` container with five independent xz streams
+  (delta-varint base/freq keys, run lengths, byte weights, u16 top-3 freq slots);
+  payload is 985,856 B plus a 40-byte header. It contains 369,209 base rules
+  (max-n=4, quantized weights) and 155,000 frequency keys with top-3 language
+  votes. Runtime expands the rule tables and builds two 20-bit prefix indexes
+  (~8.39 MiB); no shared frequency table is loaded.
+- Load: ~340–360 ms total (Full76; Fast54 ~280–300 ms; Tiny54 ~58–60 ms); steady
+  memory ~90.5 MB WS / ~95.2 MB private for Full76 (Fast54 ~53.1 / 55.3 MB;
+  Tiny54 ~16.3 / 13.6 MB), peak during load ~155 MB (Fast54 ~163 MB;
+  Tiny54 ~19.9 MB WS / 18.1 MB private). The Full76/Fast54 paths are
+  heap-resident detectors and are not a good fit for tiny CLI/WASM targets;
+  with `bundled` enabled the compressed artifacts are embedded in the
+  consuming binary (~44 MiB for Full76, ~31 MiB for Fast54, ~0.94 MiB more
+  for Tiny54).
+- `model.meta.json`, `variants/fast54/model.meta.json`,
+  `variants/tiny54/model.meta.json`, and `freq_table.meta.json` contain format,
+  configuration, size, and measured accuracy/latency metadata.
 
 ## Test results
 
@@ -134,7 +161,8 @@ for memory measurement.
 test detects_representative_languages ... ok
 test bundled_constructor_works ... ok
 test fast54_variant_works ... ok
-test result: ok. 3 passed; 0 failed
+test tiny54_variant_works ... ok
+test result: ok. 4 passed; 0 failed
 ```
 
 Full zero-shot benchmark (`examples/eval.rs`, 224,583 rows, all 76 languages):
@@ -171,6 +199,11 @@ v0.0.7 adds portable dense-cell LLR blocks (fixed-length scalar update loop,
 auto-vectorized on x86_64 and Apple Silicon/NEON) and clamps softmax
 exponentials in `detect()` / `detect_all()`; this reduces Fast54 to ~1.5 µs
 mean / 0.245 s total and Full76 to ~4.3 µs / 0.962 s with no accuracy change.
+v0.0.8 adds the standalone `Tiny54` variant: a 985,896 B model (0.94 MiB)
+with presence-voting byte n-gram rules plus compact word-frequency votes,
+87.0191% on the 54-language subset, ~5.5 µs mean and ~16.3 MB WS. It adds the
+pure-Rust `lzma-rs` dependency for Tiny54's xz streams; Full76/Fast54 artifacts
+and behavior are unchanged.
 
 ### Fast54 variant
 
@@ -192,23 +225,46 @@ ELDC scores 91.5722%. Fast54 is also ~2.8× faster per call than Full76 (1.5 vs
 4.3 µs mean) and its model file is 2.63 MiB vs 15.45 MiB (shared frequency
 table stays 28.23 MiB).
 
+### Tiny54 variant
+
+On the same 54-language ELDC-overlap subset (159,781 rows):
+
+| Metric | Tiny54 |
+|---|---:|
+| Overall | **87.0191%** |
+| Single words | 74.2825% |
+| Word pairs | 88.8908% |
+| Sentences | 97.8432% |
+| Mean latency | 5.5 µs |
+| p50 / p95 / p99 | **2.2 / 19.1 / 25.1 µs** |
+| Total classify time | 0.886 s |
+| Load artifacts | ~58–60 ms |
+| Model artifact | 985,896 B (0.94 MiB) |
+| Steady WS / private | 16.3 / 13.6 MB |
+| Peak WS / private | 19.9 / 18.1 MB |
+
+Tiny54 is ~32.8× smaller on disk than Fast54 (model + shared freq) and uses
+~3.3× less working set, at the cost of 6.13 percentage points of accuracy
+(87.0191% vs 93.1469%) and ~3.7× higher mean latency (5.5 vs 1.5 µs). It does
+not use the shared 28.23 MiB frequency table.
+
 ## Comparison with other detectors
 
 All measurements below are on the same machine and the same
 `zeroshot_test.tsv` corpus (224,583 rows, 76 languages), single-threaded,
 excluding artifact loading unless noted.
 
-| Parameter | lingua-rs 1.8.0 | ELDC (a0301db) | LangIdentify lite | LangIdentify full | CLD3 (b48dc46) | lang_visor 0.0.7 Full76 | lang_visor 0.0.7 Fast54† |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Disk (model + shared freq) | ~290–300 MB | 23 MB (exe) | 25 MB (exe) | 97 MB (exe) | **0.6 MB (exe)** | 43.68 MiB | 30.86 MiB |
-| Working Set | 165.9 MB | 29.1 MB | 206.4 MB | 1880.2 MB | **8.6 MB** | 90.5 MB | 53.1 MB |
-| Private memory | 7.9 MB | 5.0 MB | 183.6 MB | 1842.1 MB | **4.4 MB** | 95.2 MB | 55.3 MB |
-| Total classify | 115.896 s | **0.139 s** | 1.07–1.12 s | 1.35–1.38 s | 7.150 s | 0.962 s | 0.245 s† |
-| Mean latency | 516.1 µs | **0.62 µs*** | 4.8–5.0 µs | 6.0–6.2 µs | 31.84 µs | 4.3 µs | **1.5 µs†** |
-| p50 | 251.0 µs | n/a* | 1.9–2.0 µs | 2.3 µs | 19.1 µs | 1.2 µs | **0.7 µs†** |
-| p95 | 2177.5 µs | n/a* | 19.2–20.2 µs | 25.0–25.6 µs | 82.7 µs | 17.7 µs | **5.0 µs†** |
-| p99 | 3053.3 µs | n/a* | 28.3–29.6 µs | 37.2–38.3 µs | 107.3 µs | 27.2 µs | **7.5 µs†** |
-| Throughput | ~1.9k rows/s | **~1.62M rows/s*** | ~200–210k rows/s | ~163–166k rows/s | ~31k rows/s | ~233k rows/s | ~652k rows/s† |
+| Parameter | lingua-rs 1.8.0 | ELDC (a0301db) | LangIdentify lite | LangIdentify full | CLD3 (b48dc46) | lang_visor 0.0.7 Full76 | lang_visor 0.0.7 Fast54† | lang_visor 0.0.8 Tiny54† |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Disk (model + shared freq) | ~290–300 MB | 23 MB (exe) | 25 MB (exe) | 97 MB (exe) | **0.6 MB (exe)** | 43.68 MiB | 30.86 MiB | 0.94 MiB (standalone)† |
+| Working Set | 165.9 MB | 29.1 MB | 206.4 MB | 1880.2 MB | **8.6 MB** | 90.5 MB | 53.1 MB | 16.3 MB† |
+| Private memory | 7.9 MB | 5.0 MB | 183.6 MB | 1842.1 MB | **4.4 MB** | 95.2 MB | 55.3 MB | 13.6 MB† |
+| Total classify | 115.896 s | **0.139 s** | 1.07–1.12 s | 1.35–1.38 s | 7.150 s | 0.962 s | 0.245 s† | 0.886 s† |
+| Mean latency | 516.1 µs | **0.62 µs*** | 4.8–5.0 µs | 6.0–6.2 µs | 31.84 µs | 4.3 µs | **1.5 µs†** | 5.5 µs† |
+| p50 | 251.0 µs | n/a* | 1.9–2.0 µs | 2.3 µs | 19.1 µs | 1.2 µs | **0.7 µs†** | 2.2 µs† |
+| p95 | 2177.5 µs | n/a* | 19.2–20.2 µs | 25.0–25.6 µs | 82.7 µs | 17.7 µs | **5.0 µs†** | 19.1 µs† |
+| p99 | 3053.3 µs | n/a* | 28.3–29.6 µs | 37.2–38.3 µs | 107.3 µs | 27.2 µs | **7.5 µs†** | 25.1 µs† |
+| Throughput | ~1.9k rows/s | **~1.62M rows/s*** | ~200–210k rows/s | ~163–166k rows/s | ~31k rows/s | ~233k rows/s | ~652k rows/s† | ~180k rows/s† |
 
 \* ELDC is a C CLI that reads one text per line and writes one language code per
 line; its total/mean/throughput are end-to-end batch numbers, so per-row
@@ -218,7 +274,8 @@ measured a median of **0.103 s** (~0.65 µs/row, ~1.55M rows/s) across three
 runs (accuracy 91.5722% there). ELDC is the fastest detector measured here, at
 the cost of narrower language coverage and a different label space (see below).
 On the full corpus ELDC is ~7× faster than Full76 v0.0.7; on the 54-language
-subset its CLI (0.103 s) is ~2.4× faster than Fast54 v0.0.7 (0.245 s).
+subset its CLI (0.103 s) is ~2.4× faster than Fast54 v0.0.7 (0.245 s) and
+~8.6× faster than Tiny54 v0.0.8 (0.886 s).
 
 Methodology: lang_visor numbers come from `examples/eval.rs` (TSV parsing,
 `detect()` with softmax confidence, per-row timing); when confidence is not
@@ -231,14 +288,15 @@ model data (lite and full features); CLD3 (`b48dc46`, Apache-2.0) from a local
 MSVC/CMake build (`COMPILER_MSVC`/`PROTOBUF_USE_DLLS`, protobuf 5.29 + abseil).
 The harnesses are not byte-for-byte identical.
 
-† Fast54 rows are measured on its **54-language subset** (159,781 rows), not the
-full 76-language test; Full76 numbers are on all 224,583 rows. Fast54's disk
-size includes the shared 28.23 MiB frequency table (model itself is 2.63 MiB);
-its load time is ~280–300 ms including the frequency-table remap. Peak WS during
-Fast54 load was ~163 MB (vs ~155 MB for Full76): the compact frequency table is
-built while the legacy remap arrays are still alive. Building/remapping the
-compact table in place in a future version could bring the Fast54 load peak
-well below 100 MB.
+† Fast54/Tiny54 rows are measured on their **54-language subset** (159,781 rows),
+not the full 76-language test; Full76 numbers are on all 224,583 rows. Fast54's
+disk size includes the shared 28.23 MiB frequency table (model itself is
+2.63 MiB); its load time is ~280–300 ms including the frequency-table remap.
+Peak WS during Fast54 load was ~163 MB (vs ~155 MB for Full76): the compact
+frequency table is built while the legacy remap arrays are still alive.
+Building/remapping the compact table in place in a future version could bring
+the Fast54 load peak well below 100 MB. Tiny54 is standalone (no shared freq
+table): 0.94 MiB disk, ~58–60 ms load, peak WS/private ~19.9/18.1 MB.
 
 ### Accuracy on the same test set
 
@@ -256,6 +314,7 @@ accuracy reports):
 | ELDC (a0301db) | 159,781 | 54/76 overlap | 91.5722% | 82.2058% | 93.4829% | 98.9931% |
 | lang_visor 0.0.7 Full76 on ELDC's 54 | 159,781 | 54 | 90.9676% | — | — | — |
 | **lang_visor 0.0.7 Fast54 on ELDC's 54** | 159,781 | 54 | **93.1469%** | 85.2774% | 94.9117% | 99.2208% |
+| lang_visor 0.0.8 Tiny54 on ELDC's 54 | 159,781 | 54 | 87.0191% | 74.2825% | 88.8908% | 97.8432% |
 | lang_visor 0.0.7 Fast54 on LangIdentify's 53 | 156,781 | 53 | 93.1063% | — | — | — |
 | CLD3 (70-lang overlap) | 206,583 | 70/76 (`az,be,lg,nn,tn,ts` unsupported) | 68.7869% | 47.1199% | 65.7760% | 93.1103% |
 | lang_visor 0.0.7 Full76 on CLD3's 70 | 206,583 | 70 | 89.9609% | — | — | — |
@@ -320,19 +379,21 @@ used.
 
 All artifacts, test data, and configuration are included:
 
-- `artifacts/*.zst` — prebuilt model and frequency table;
-- `artifacts/*.meta.json` — format metadata;
+- `artifacts/*.zst`, `artifacts/variants/tiny54/model.trz1` — prebuilt models and frequency table;
+- `artifacts/*.meta.json`, `artifacts/variants/*/model.meta.json` — format, config, and measurement metadata;
 - `data/zeroshot_test.tsv.zst`, `data/tech_tokens.txt` — evaluation set and config;
 - `THIRD_PARTY_NOTICES.md`, `THIRD_PARTY_LICENSES/` — attribution and data licenses.
 
-The only direct Rust dependency is `ruzstd` (which pulls `twox-hash`
-transitively), fetched from crates.io using `Cargo.lock`; no external training
-tree or files are required for building or testing:
+Direct Rust dependencies are `ruzstd` (Full76/Fast54 artifacts; pulls
+`twox-hash` transitively) and `lzma-rs` (pure-Rust xz decoder for Tiny54; pulls
+`byteorder` and `crc` transitively), fetched from crates.io using `Cargo.lock`;
+no external training tree or files are required for building or testing:
 
 ```bash
 cargo build --release
 cargo test --release
 cargo run --release --example eval
+cargo run --release --example eval -- data/zeroshot_test.tsv.zst tiny54
 ```
 
 ## License

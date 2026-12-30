@@ -36,3 +36,16 @@ fn fast54_variant_works() {
     assert_eq!(det.detect_lang("我想要一杯热咖啡，谢谢你。"), Some("zh"));
     assert_eq!(det.languages(), &lang_visor::LANGUAGES_FAST);
 }
+
+#[cfg(feature = "bundled")]
+#[test]
+fn tiny54_variant_works() {
+    let det = LanguageDetector::new_variant(ModelVariant::Tiny54).expect("load tiny54 artifacts");
+    assert_eq!(det.detect_lang("Bonjour le monde"), Some("fr"));
+    assert_eq!(det.detect_lang("Съешь же ещё этих мягких французских булок, да выпей чаю."), Some("ru"));
+    assert_eq!(det.detect_lang("我想要一杯热咖啡，谢谢你。"), Some("zh"));
+    assert_eq!(det.languages(), &lang_visor::LANGUAGES_FAST);
+    let dir_det = LanguageDetector::from_dir_variant(env!("CARGO_MANIFEST_DIR"), ModelVariant::Tiny54)
+        .expect("load tiny54 from dir");
+    assert_eq!(dir_det.detect_lang("The quick brown fox jumps over the lazy dog."), Some("en"));
+}
