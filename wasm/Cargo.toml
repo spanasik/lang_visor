@@ -1,0 +1,24 @@
+[package]
+name = "lang_visor_wasm"
+version = "0.0.8"
+edition = "2021"
+license-file = "../LICENSE"
+description = "Browser/WebAssembly binding for lang_visor Tiny54"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[workspace]
+
+[dependencies]
+lang_visor = { path = "..", default-features = false }
+wasm-bindgen = "0.2.131"
+js-sys = "0.3"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"

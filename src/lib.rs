@@ -1260,6 +1260,12 @@ impl CompactFreq {
     }
 }
 
+static NEXT_FREQ_CACHE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_freq_cache_id() -> u64 {
+    NEXT_FREQ_CACHE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 struct WordFreqTable {
     hashes: Vec<u64>,
     offsets: Vec<u32>,
@@ -1268,17 +1274,19 @@ struct WordFreqTable {
     bucket_shift: u32,
     compact: Option<CompactFreq>,
     counts: (usize, usize),
+    cache_id: u64,
 }
 
 impl WordFreqTable {
     fn empty() -> Self {
-        Self { hashes: Vec::new(), offsets: vec![0], entries: Vec::new(), dir: Vec::new(), bucket_shift: 0, compact: None, counts: (0, 0) }
+        Self { hashes: Vec::new(), offsets: vec![0], entries: Vec::new(), dir: Vec::new(), bucket_shift: 0, compact: None, counts: (0, 0), cache_id: next_freq_cache_id() }
     }
 
     fn from_parts(hashes: Vec<u64>, offsets: Vec<u32>, entries: Vec<(u8, i8)>) -> Self {
         let counts = (hashes.len(), entries.len());
+        let cache_id = next_freq_cache_id();
         if !hashes.windows(2).all(|w| w[0] <= w[1]) {
-            return Self { hashes, offsets, entries, dir: Vec::new(), bucket_shift: 0, compact: None, counts };
+            return Self { hashes, offsets, entries, dir: Vec::new(), bucket_shift: 0, compact: None, counts, cache_id };
         }
         let bits: u32 = std::env::var("LV_FREQ_BUCKET_BITS").ok().and_then(|s| s.parse().ok()).unwrap_or(20).clamp(8, 24);
         let bcount = 1usize << bits;
@@ -1292,7 +1300,7 @@ impl WordFreqTable {
             dir[b] = pos as u32;
         }
         dir[bcount] = n as u32;
-        Self { hashes, offsets, entries, dir, bucket_shift: shift, compact: None, counts }
+        Self { hashes, offsets, entries, dir, bucket_shift: shift, compact: None, counts, cache_id }
     }
 
     fn get(&self, h: u64) -> Option<FreqEntries<'_>> {
@@ -1323,7 +1331,7 @@ impl WordFreqTable {
         let entries = std::mem::take(&mut self.entries);
         let compact = CompactFreq::from_parts(hashes, offsets, entries);
         let counts = (compact.n_words, compact.n_entries);
-        Self { hashes: Vec::new(), offsets: Vec::new(), entries: Vec::new(), dir: Vec::new(), bucket_shift: 0, compact: Some(compact), counts }
+        Self { hashes: Vec::new(), offsets: Vec::new(), entries: Vec::new(), dir: Vec::new(), bucket_shift: 0, compact: Some(compact), counts, cache_id: next_freq_cache_id() }
     }
 
     fn remap(&self, map: &[u8]) -> Self {
@@ -1347,7 +1355,7 @@ impl WordFreqTable {
         }
         let compact = CompactFreq::from_parts(hashes, offsets, entries);
         let counts = (compact.n_words, compact.n_entries);
-        Self { hashes: Vec::new(), offsets: Vec::new(), entries: Vec::new(), dir: Vec::new(), bucket_shift: 0, compact: Some(compact), counts }
+        Self { hashes: Vec::new(), offsets: Vec::new(), entries: Vec::new(), dir: Vec::new(), bucket_shift: 0, compact: Some(compact), counts, cache_id: next_freq_cache_id() }
     }
 }
 
@@ -1373,8 +1381,16 @@ enum FreqLook {
     Lookup,
 }
 
+struct FreqCache {
+    table_id: u64,
+    slots: Vec<FreqCacheSlot>,
+}
+
 thread_local! {
-    static FREQ_CACHE: RefCell<Vec<FreqCacheSlot>> = RefCell::new(vec![FreqCacheSlot::default(); FREQ_CACHE_SIZE]);
+    static FREQ_CACHE: RefCell<FreqCache> = RefCell::new(FreqCache {
+        table_id: 0,
+        slots: vec![FreqCacheSlot::default(); FREQ_CACHE_SIZE],
+    });
 }
 
 #[inline]
@@ -1383,7 +1399,11 @@ fn freq_lookup_cached(table: &WordFreqTable, key: u64) -> FreqLook {
     let idx = (key as usize) & FREQ_CACHE_MASK;
     FREQ_CACHE.with(|c| {
         let mut cache = c.borrow_mut();
-        let slot = &mut cache[idx];
+        if cache.table_id != table.cache_id {
+            cache.slots.fill(FreqCacheSlot::default());
+            cache.table_id = table.cache_id;
+        }
+        let slot = &mut cache.slots[idx];
         if slot.key == key {
             let len = slot.len as usize;
             if len == 255 { return FreqLook::Lookup; }
@@ -1868,7 +1888,7 @@ impl LanguageDetector {
         if tech.exists() { let _ = lexicon::load_tech_tokens_from_file(&tech); }
         if variant == ModelVariant::Tiny54 {
             let model = d.join("artifacts/variants/tiny54/model.trz1");
-            return Self::from_tiny_path(&model, variant.languages());
+            return Self::from_tiny_path_with_languages(&model, variant.languages());
         }
         let model = match variant {
             ModelVariant::Full76 => d.join("artifacts/model.lvm2.zst"),
@@ -1892,9 +1912,19 @@ impl LanguageDetector {
         })
     }
 
-    fn from_tiny_path(path: &Path, languages: &'static [&'static str]) -> Result<Self, String> {
+    fn from_tiny_path_with_languages(path: &Path, languages: &'static [&'static str]) -> Result<Self, String> {
         let model = TinyModel::from_path(path)?;
         Self::from_tiny_model(model, languages)
+    }
+
+    /// Load a Tiny54 model from an external TRZ1 artifact path (no shared freq table needed).
+    pub fn from_tiny_path(path: impl AsRef<Path>) -> Result<Self, String> {
+        Self::from_tiny_path_with_languages(path.as_ref(), &LANGUAGES_FAST)
+    }
+
+    /// Load Tiny54 from `<dir>/artifacts/variants/tiny54/model.trz1`.
+    pub fn from_dir_tiny54(dir: impl AsRef<Path>) -> Result<Self, String> {
+        Self::from_dir_variant(dir, ModelVariant::Tiny54)
     }
 
     fn from_loaded(mut model: LoadedModel, freq: WordFreqTable, languages: &'static [&'static str]) -> Result<Self, String> {
@@ -1940,6 +1970,12 @@ impl LanguageDetector {
         Self::new_variant(ModelVariant::Full76)
     }
 
+    /// Load the bundled Tiny54 variant (`bundled` feature).
+    #[cfg(feature = "bundled")]
+    pub fn new_tiny54() -> Result<Self, String> {
+        Self::new_variant(ModelVariant::Tiny54)
+    }
+
     /// Load one of the bundled model variants (`bundled` feature).
     #[cfg(feature = "bundled")]
     pub fn new_variant(variant: ModelVariant) -> Result<Self, String> {
@@ -1970,7 +2006,7 @@ impl LanguageDetector {
 
     pub fn from_paths_variant(model_path: &Path, freq_path: &Path, variant: ModelVariant) -> Result<Self, String> {
         if variant == ModelVariant::Tiny54 {
-            return Self::from_tiny_path(model_path, variant.languages());
+            return Self::from_tiny_path_with_languages(model_path, variant.languages());
         }
         Self::from_paths_with_languages(model_path, freq_path, variant.languages())
     }

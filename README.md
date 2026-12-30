@@ -34,6 +34,8 @@ Available methods:
   `bundled` feature (enabled by default).
 - `LanguageDetector::new_variant(ModelVariant::Fast54 | ModelVariant::Tiny54)` —
   embedded 54-language variants (also `ModelVariant::Full76`; requires `bundled`).
+- `LanguageDetector::new_tiny54()` — embedded Tiny54 convenience constructor;
+  `from_dir_tiny54(dir)` / `from_tiny_path(path)` load Tiny54 from files.
 - `LanguageDetector::from_bytes(model, freq)` — load compressed or raw
   artifact bytes in memory (e.g. from `include_bytes!`) for the full model.
 - `LanguageDetector::from_bytes_with_languages(model, freq, languages)` — same
@@ -78,7 +80,12 @@ let fast_lang = fast.detect_lang("Bonjour le monde");
 
 let tiny = LanguageDetector::new_variant(ModelVariant::Tiny54)?;
 let tiny_lang = tiny.detect_lang("Bonjour le monde");
+
+// Or the dedicated convenience path (uses the embedded TRZ1 artifact):
+let tiny = LanguageDetector::new_tiny54()?;
 ```
+
+Native Rust example: `cargo run --release --example tiny54 -- "Привет мир"`.
 
 The Fast54 model shares `artifacts/freq_table.lvp2.zst`; the frequency table's
 language indices are remapped to the 54-language order at load time. It is
@@ -116,6 +123,34 @@ path and variant can be passed as arguments, e.g.
 (variants: `full76`, `fast54`, `tiny54`; non-full variants evaluate on their
 54-language subset). `examples/mem.rs` accepts the same variant name and sleeps
 for 15 seconds for memory measurement.
+
+## Browser / WebAssembly (Tiny54)
+
+A standalone Tiny54 WASM build is available from the `wasm` crate
+(`wasm/Cargo.toml`): the 985,896 B Tiny54 artifact is embedded into the binary,
+so the generated `lang_visor_tiny54_bg.wasm` is ~1.2 MiB and needs no separate
+model file. The GitHub Actions workflow `.github/workflows/wasm.yml` builds it
+on `v*` tags and attaches the assets to the GitHub Release, plus uploads them as
+a workflow artifact. Release assets:
+
+- `lang_visor_tiny54_bg.wasm` — WebAssembly module with embedded model;
+- `lang_visor_tiny54.js` — ES-module loader (`wasm-bindgen --target web`);
+- `lang_visor_tiny54.d.ts` — TypeScript definitions;
+- `lang_visor_tiny54_wasm.zip` — the above plus a ready `index.html` demo.
+
+Usage in a browser (serve the unzipped files over HTTP):
+
+```html
+<script type="module">
+  import init, { LangVisor } from "./lang_visor_tiny54.js";
+  await init();
+  const det = new LangVisor();
+  console.log(det.detect("Съешь же ещё этих мягких французских булок."));
+  console.log(det.detect_lang("Bonjour le monde")); // "fr"
+</script>
+```
+
+Local build instructions are in [`wasm/README.md`](wasm/README.md).
 
 ## Artifacts and size
 
@@ -352,6 +387,63 @@ languages counted wrong it scores 65.4831%. On the 70-language overlap:
 30.96 µs mean, p50/p95/p99 18.4/81.5/114.7 µs, total 6.396 s; our Full76
 scores 89.9609% on the same 70 languages (4.4 µs mean, p50/p95/p99
 1.2/18.1/28.3 µs, total 0.914 s).
+
+### Per-language accuracy (European languages)
+
+Per-language accuracy on the same `zeroshot_test.tsv` corpus with default
+settings (`detect_lang()` argmax accuracy). The 32 languages supported by all
+variants are evaluated on identical rows; the eight Full76-only languages
+(`bs, cy, eo, ga, la, lb, mk, nn`) are marked `—` for Fast54/Tiny54.
+
+| Language | Test rows | Full76 | Fast54 | Tiny54 |
+|---|---:|---:|---:|---:|
+| Albanian (`sq`) | 3000 | 91.8333% | 92.0333% | 85.6333% |
+| Basque (`eu`) | 3000 | 90.0000% | 90.8000% | 88.4333% |
+| Belarusian (`be`) | 3000 | 97.7667% | 97.6667% | 96.6333% |
+| Bosnian (`bs`) | 3000 | 50.0667% | — | — |
+| Bulgarian (`bg`) | 3000 | 91.1667% | 95.3333% | 92.6333% |
+| Catalan (`ca`) | 2993 | 83.4948% | 84.0294% | 74.2065% |
+| Croatian (`hr`) | 3000 | 60.9333% | 91.9333% | 84.2333% |
+| Czech (`cs`) | 3000 | 82.3667% | 81.6333% | 73.9333% |
+| Danish (`da`) | 3000 | 82.4000% | 83.9333% | 78.2333% |
+| Dutch (`nl`) | 3000 | 83.8000% | 87.8667% | 77.8667% |
+| English (`en`) | 3000 | 90.1333% | 92.5667% | 91.4333% |
+| Esperanto (`eo`) | 3000 | 93.7667% | — | — |
+| Estonian (`et`) | 3000 | 96.0667% | 96.1333% | 89.9667% |
+| Finnish (`fi`) | 3000 | 97.9000% | 97.7000% | 95.5333% |
+| French (`fr`) | 3000 | 92.5333% | 93.5667% | 83.5667% |
+| German (`de`) | 3000 | 91.0000% | 92.5667% | 86.2333% |
+| Greek (`el`) | 3000 | 100.0000% | 100.0000% | 100.0000% |
+| Hungarian (`hu`) | 3000 | 96.8333% | 96.9000% | 93.0667% |
+| Icelandic (`is`) | 3000 | 96.5000% | 96.8667% | 93.4667% |
+| Irish (`ga`) | 3000 | 94.4000% | — | — |
+| Italian (`it`) | 3000 | 93.6667% | 94.8667% | 87.2000% |
+| Latin (`la`) | 2840 | 91.9366% | — | — |
+| Latvian (`lv`) | 2998 | 96.6311% | 97.0647% | 93.1621% |
+| Lithuanian (`lt`) | 3000 | 97.4000% | 97.5333% | 92.0333% |
+| Luxembourgish (`lb`) | 2731 | 88.8319% | — | — |
+| Macedonian (`mk`) | 3000 | 86.6000% | — | — |
+| Norwegian Bokmål (`nb`) | 3000 | 69.7000% | 82.0000% | 71.0333% |
+| Norwegian Nynorsk (`nn`) | 3000 | 79.0333% | — | — |
+| Polish (`pl`) | 3000 | 96.9333% | 97.2000% | 92.4667% |
+| Portuguese (`pt`) | 3000 | 85.9667% | 86.0667% | 77.4667% |
+| Romanian (`ro`) | 3000 | 92.6000% | 92.8667% | 82.3667% |
+| Russian (`ru`) | 3000 | 92.2667% | 92.2000% | 86.1667% |
+| Serbian (`sr`) | 3000 | 90.7000% | 94.1333% | 71.1000% |
+| Slovak (`sk`) | 3000 | 89.1000% | 89.1667% | 74.3667% |
+| Slovenian (`sl`) | 3000 | 88.0333% | 89.5667% | 74.0667% |
+| Spanish (`es`) | 3000 | 79.0667% | 79.6667% | 72.3333% |
+| Swedish (`sv`) | 3000 | 89.4667% | 89.9000% | 77.8667% |
+| Turkish (`tr`) | 3000 | 94.7000% | 93.7000% | 79.4000% |
+| Ukrainian (`uk`) | 3000 | 94.2667% | 94.5000% | 75.0333% |
+| Welsh (`cy`) | 2752 | 90.0799% | — | — |
+
+Weighted accuracy: on the 32 shared European languages Full76 / Fast54 / Tiny54
+score **89.8511% / 91.9367% / 84.0985%** (95,991 rows). Across all 40 European
+languages (including Full76-only), Full76 scores **88.7415%** (119,314 rows).
+On the full 76-language test set Full76 scores **90.0273%** (224,583 rows).
+Cross-variant weighted totals on the 54-language subset are in the table above
+(Full76 90.9676%, Fast54 93.1469%, Tiny54 87.0191%; 159,781 rows).
 
 ## Data and licenses
 

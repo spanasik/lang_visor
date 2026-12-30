@@ -1,0 +1,72 @@
+name: wasm
+
+on:
+  push:
+    tags:
+      - "v*"
+  pull_request:
+    paths:
+      - ".github/workflows/wasm.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "src/**"
+      - "wasm/**"
+      - "artifacts/variants/tiny54/**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  tiny54-wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-wasm-${{ hashFiles('wasm/Cargo.lock', 'Cargo.lock') }}
+
+      - name: Install wasm-bindgen-cli
+        run: cargo install wasm-bindgen-cli --version 0.2.131 --locked
+
+      - name: Build Tiny54 WASM
+        run: |
+          cargo build --release --locked --target wasm32-unknown-unknown \
+            --manifest-path wasm/Cargo.toml --target-dir target
+          wasm-bindgen target/wasm32-unknown-unknown/release/lang_visor_wasm.wasm \
+            --target web --out-dir dist --out-name lang_visor_tiny54
+          cp wasm/demo.html dist/index.html
+          cd dist
+          zip -9 ../lang_visor_tiny54_wasm.zip *
+          cd ..
+          ls -lh dist lang_visor_tiny54_wasm.zip
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lang_visor_tiny54_wasm
+          path: |
+            lang_visor_tiny54_wasm.zip
+            dist/lang_visor_tiny54_bg.wasm
+            dist/lang_visor_tiny54.js
+            dist/lang_visor_tiny54.d.ts
+
+      - name: Attach to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            lang_visor_tiny54_wasm.zip
+            dist/lang_visor_tiny54_bg.wasm
+            dist/lang_visor_tiny54.js
+            dist/lang_visor_tiny54.d.ts

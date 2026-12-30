@@ -29,6 +29,25 @@ fn bundled_constructor_works() {
 
 #[cfg(feature = "bundled")]
 #[test]
+fn dense_detectors_do_not_share_freq_cache() {
+    let full = LanguageDetector::new().expect("load full76");
+    let fast = LanguageDetector::new_variant(ModelVariant::Fast54).expect("load fast54");
+    let cases = [
+        ("The quick brown fox jumps over the lazy dog.", "en"),
+        ("Съешь же ещё этих мягких французских булок, да выпей чаю.", "ru"),
+        ("Szybki brązowy lis przeskakuje nad leniwym psem.", "pl"),
+        ("Bonjour le monde", "fr"),
+    ];
+    for (text, want) in cases {
+        assert_eq!(full.detect_lang(text), Some(want), "full76: {text:?}");
+    }
+    for (text, want) in cases {
+        assert_eq!(fast.detect_lang(text), Some(want), "fast54 after full76: {text:?}");
+    }
+}
+
+#[cfg(feature = "bundled")]
+#[test]
 fn fast54_variant_works() {
     let det = LanguageDetector::new_variant(ModelVariant::Fast54).expect("load fast54 artifacts");
     assert_eq!(det.detect_lang("Bonjour le monde"), Some("fr"));
@@ -48,4 +67,6 @@ fn tiny54_variant_works() {
     let dir_det = LanguageDetector::from_dir_variant(env!("CARGO_MANIFEST_DIR"), ModelVariant::Tiny54)
         .expect("load tiny54 from dir");
     assert_eq!(dir_det.detect_lang("The quick brown fox jumps over the lazy dog."), Some("en"));
+    let conv = LanguageDetector::new_tiny54().expect("load tiny54 convenience");
+    assert_eq!(conv.detect_lang("Szybki brązowy lis przeskakuje nad leniwym psem."), Some("pl"));
 }
