@@ -289,7 +289,7 @@ All measurements below are on the same machine and the same
 `zeroshot_test.tsv` corpus (224,583 rows, 76 languages), single-threaded,
 excluding artifact loading unless noted.
 
-| Parameter | lingua-rs 1.8.0 | ELDC (a0301db) | LangIdentify lite | LangIdentify full | CLD3 (b48dc46) | lang_visor 0.0.7 Full76 | lang_visor 0.0.7 Fast54† | lang_visor 0.0.8 Tiny54† |
+| Parameter | lingua-rs 1.8.0 | ELDC (a0301db) | LangIdentify lite | LangIdentify full | CLD3 (b48dc46) | lang_visor 0.0.8 Full76 | lang_visor 0.0.8 Fast54† | lang_visor 0.0.8 Tiny54† |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Disk (model + shared freq) | ~290–300 MB | 23 MB (exe) | 25 MB (exe) | 97 MB (exe) | **0.6 MB (exe)** | 43.68 MiB | 30.86 MiB | 0.94 MiB (standalone)† |
 | Working Set | 165.9 MB | 29.1 MB | 206.4 MB | 1880.2 MB | **8.6 MB** | 90.5 MB | 53.1 MB | 16.3 MB† |
@@ -308,8 +308,8 @@ corpus; on the same 54-language subset used for Fast54 (159,781 rows) its CLI
 measured a median of **0.103 s** (~0.65 µs/row, ~1.55M rows/s) across three
 runs (accuracy 91.5722% there). ELDC is the fastest detector measured here, at
 the cost of narrower language coverage and a different label space (see below).
-On the full corpus ELDC is ~7× faster than Full76 v0.0.7; on the 54-language
-subset its CLI (0.103 s) is ~2.4× faster than Fast54 v0.0.7 (0.245 s) and
+On the full corpus ELDC is ~7× faster than Full76 v0.0.8; on the 54-language
+subset its CLI (0.103 s) is ~2.4× faster than Fast54 v0.0.8 (0.245 s) and
 ~8.6× faster than Tiny54 v0.0.8 (0.886 s).
 
 Methodology: lang_visor numbers come from `examples/eval.rs` (TSV parsing,
@@ -340,21 +340,21 @@ accuracy reports):
 
 | Detector | Rows | Labels | Overall | Single | Pairs | Sentences |
 |---|---:|---:|---:|---:|---:|---:|
-| lang_visor 0.0.7 Full76 | 224,583 | 76/76 | **90.0273%** | 81.1143% | 91.7961% | 97.0226% |
+| lang_visor 0.0.8 Full76 | 224,583 | 76/76 | **90.0273%** | 81.1143% | 91.7961% | 97.0226% |
 | lingua-rs 1.8.0 (high-accuracy) | 221,852 | 75/76 (`lb` unsupported) | 86.2836% | 73.7930% | 88.8919% | 95.9950% |
-| lang_visor 0.0.7 Full76 on lingua's 75 | 221,852 | 75 | 90.0420% | — | — | — |
+| lang_visor 0.0.8 Full76 on lingua's 75 | 221,852 | 75 | 90.0420% | — | — | — |
 | LangIdentify lite (73-lang overlap) | 215,583 | 73/76 (`bs,kk,mr` unsupported) | 87.4206% | 75.4616% | 89.4429% | 97.1511% |
 | LangIdentify full (73-lang overlap) | 215,583 | 73/76 (`bs,kk,mr` unsupported) | 90.1384% | 80.7893% | 92.1422% | 97.3202% |
-| lang_visor 0.0.7 Full76 on LangIdentify's 73 | 215,583 | 73 | 90.4287% | — | — | — |
+| lang_visor 0.0.8 Full76 on LangIdentify's 73 | 215,583 | 73 | 90.4287% | — | — | — |
 | ELDC (a0301db) | 159,781 | 54/76 overlap | 91.5722% | 82.2058% | 93.4829% | 98.9931% |
-| lang_visor 0.0.7 Full76 on ELDC's 54 | 159,781 | 54 | 90.9676% | — | — | — |
-| **lang_visor 0.0.7 Fast54 on ELDC's 54** | 159,781 | 54 | **93.1469%** | 85.2774% | 94.9117% | 99.2208% |
+| lang_visor 0.0.8 Full76 on ELDC's 54 | 159,781 | 54 | 90.9676% | — | — | — |
+| **lang_visor 0.0.8 Fast54 on ELDC's 54** | 159,781 | 54 | **93.1469%** | 85.2774% | 94.9117% | 99.2208% |
 | lang_visor 0.0.8 Tiny54 on ELDC's 54 | 159,781 | 54 | 87.0191% | 74.2825% | 88.8908% | 97.8432% |
-| lang_visor 0.0.7 Fast54 on LangIdentify's 53 | 156,781 | 53 | 93.1063% | — | — | — |
+| lang_visor 0.0.8 Fast54 on LangIdentify's 53 | 156,781 | 53 | 93.1063% | — | — | — |
 | CLD3 (70-lang overlap) | 206,583 | 70/76 (`az,be,lg,nn,tn,ts` unsupported) | 68.7869% | 47.1199% | 65.7760% | 93.1103% |
-| lang_visor 0.0.7 Full76 on CLD3's 70 | 206,583 | 70 | 89.9609% | — | — | — |
+| lang_visor 0.0.8 Full76 on CLD3's 70 | 206,583 | 70 | 89.9609% | — | — | — |
 | CLD3 (52-lang overlap with Fast54) | 153,781 | 52 | 71.1297% | 51.1326% | 68.7927% | 93.4466% |
-| lang_visor 0.0.7 Fast54 on CLD3's 52 | 153,781 | 52 | 93.0707% | — | — | — |
+| lang_visor 0.0.8 Fast54 on CLD3's 52 | 153,781 | 52 | 93.0707% | — | — | — |
 
 ELDC supports 60 languages, of which 54 overlap with our 76; in particular
 `id`, `bs`, and `nn` are absent, and Norwegian is a single `no` class. Counting
